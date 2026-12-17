@@ -34,6 +34,17 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& engine,
     midiHeader.setColour(juce::Label::textColourId, theme::textSecondary);
     addAndMakeVisible(midiHeader);
 
+    ignoreFcbBanksToggle.setColour(juce::ToggleButton::tickColourId, theme::accentCyan);
+    ignoreFcbBanksToggle.setToggleState(midiRouter.isIgnoringFcbBanks(), juce::dontSendNotification);
+    ignoreFcbBanksToggle.setTooltip(
+        "Folds FCB1010 notes 0-99 modulo 10 (e.g. Notes 1, 11, 21...91 -> Button 1; 0, 10, 20...90 -> Button 10) "
+        "so accidentally bumping Bank UP/DOWN keeps all 10 buttons working identically.");
+    ignoreFcbBanksToggle.onClick = [this]()
+    {
+        midiRouter.setIgnoreFcbBanks(ignoreFcbBanksToggle.getToggleState());
+    };
+    addAndMakeVisible(ignoreFcbBanksToggle);
+
     midiMonitorLabel.setFont(theme::makeFont(11.5f, false, true));
     midiMonitorLabel.setColour(juce::Label::textColourId, theme::accentGreen);
     addAndMakeVisible(midiMonitorLabel);
@@ -347,9 +358,9 @@ void AudioSettingsDialog::resized()
         audioSelector->resized(); // Lets AudioDeviceSelectorComponent compute its exact natural height safely inside Viewport
     }
 
-    // 2. MIDI Inputs card (scrollable toggle list + live MIDI monitor)
-    const int midiListH = juce::jlimit(44, 72, std::max(1, midiToggles.size()) * 24);
-    const int midiCardH = 16 + 24 + 6 + midiListH + 6 + 20;
+    // 2. MIDI Inputs card (scrollable toggle list + FCB bank-agnostic toggle + live MIDI monitor)
+    const int midiListH = juce::jlimit(40, 68, std::max(1, midiToggles.size()) * 24);
+    const int midiCardH = 16 + 24 + 6 + midiListH + 6 + 24 + 4 + 20;
     midiCardBounds = area.removeFromTop(midiCardH);
     area.removeFromTop(10);
 
@@ -361,6 +372,8 @@ void AudioSettingsDialog::resized()
         m.removeFromTop(6);
 
         midiMonitorLabel.setBounds(m.removeFromBottom(20));
+        m.removeFromBottom(4);
+        ignoreFcbBanksToggle.setBounds(m.removeFromBottom(24));
         m.removeFromBottom(6);
 
         midiViewport.setBounds(m);

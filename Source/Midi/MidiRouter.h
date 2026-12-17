@@ -54,6 +54,14 @@ public:
                         int& outChannel,
                         int& outNumber) const;
 
+    // Ignore FCB1010 bank selection (Banks 00-09 send notes 0..99 where note % 10 identifies Buttons 1-10)
+    bool isIgnoringFcbBanks() const noexcept { return ignoreFcbBanks.load(std::memory_order_relaxed); }
+    void setIgnoreFcbBanks(bool ignore, bool persist = true);
+    static constexpr int foldFcbBankNumber(int number, bool ignoreBanks) noexcept
+    {
+        return (ignoreBanks && number >= 0 && number <= 99) ? (number % 10) : number;
+    }
+
     // Clears held-note tracking state (e.g. on device unplug or reset)
     void resetNoteStates();
 
@@ -89,6 +97,7 @@ private:
     mutable juce::SpinLock templateLock;
     std::vector<MidiBoardTemplate> templates;
     MidiBoardTemplate activeTemplate;
+    std::atomic<bool> ignoreFcbBanks { true };
 
     // Active-note bounce filter: [channel 0..15][note 0..127] = true while note is currently held
     mutable juce::SpinLock noteStateLock;

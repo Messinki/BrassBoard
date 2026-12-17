@@ -6,9 +6,17 @@ MidiRouter::MidiRouter(AudioEngine& engine)
     : audioEngine(engine),
       startupTimeMs(juce::Time::getMillisecondCounterHiRes())
 {
+    ignoreFcbBanks.store(MidiTemplateManager::loadIgnoreFcbBanks(), std::memory_order_relaxed);
     resetNoteStates();
     reloadTemplates();
     refreshDevices();
+}
+
+void MidiRouter::setIgnoreFcbBanks(bool ignore, bool persist)
+{
+    ignoreFcbBanks.store(ignore, std::memory_order_relaxed);
+    if (persist)
+        MidiTemplateManager::saveIgnoreFcbBanks(ignore);
 }
 
 MidiRouter::~MidiRouter()
@@ -316,23 +324,33 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
 
     lastMidiTimeMs.store(juce::Time::getMillisecondCounterHiRes(), std::memory_order_relaxed);
 
-    // Snapshot active template once for monitor annotation, MIDI learn, and trigger resolution
+    // Snapshot active template & bank-folding mode once for monitor, MIDI learn, and trigger resolution
     const auto tpl = getActiveTemplate();
+    const bool ignoreBanks = ignoreFcbBanks.load(std::memory_order_relaxed);
 
     // Update live MIDI monitor text (including active board template match if any!)
     {
         juce::String desc;
+        juce::String bankNoteTag;
         const MidiTemplateControl* matchedCtrl = nullptr;
 
         if (msg.isNoteOn(false))
         {
-            desc = "Note " + juce::String(msg.getNoteNumber()) + " ON vel " + juce::String(msg.getVelocity());
-            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, msg.getNoteNumber());
+            const int rawNote = msg.getNoteNumber();
+            const int effNote = foldFcbBankNumber(rawNote, ignoreBanks);
+            desc = "Note " + juce::String(rawNote) + " ON vel " + juce::String(msg.getVelocity());
+            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, effNote);
+            if (ignoreBanks && rawNote >= 10 && rawNote <= 99)
+                bankNoteTag = " [Bank 0" + juce::String(rawNote / 10) + "]";
         }
         else if (msg.isNoteOff(true))
         {
-            desc = "Note " + juce::String(msg.getNoteNumber()) + " OFF";
-            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, msg.getNoteNumber());
+            const int rawNote = msg.getNoteNumber();
+            const int effNote = foldFcbBankNumber(rawNote, ignoreBanks);
+            desc = "Note " + juce::String(rawNote) + " OFF";
+            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, effNote);
+            if (ignoreBanks && rawNote >= 10 && rawNote <= 99)
+                bankNoteTag = " [Bank 0" + juce::String(rawNote / 10) + "]";
         }
         else if (msg.isController())
         {
@@ -341,15 +359,21 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
         }
         else if (msg.isProgramChange())
         {
-            desc = "PC " + juce::String(msg.getProgramChangeNumber());
-            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::ProgramChange, ch, msg.getProgramChangeNumber());
+            const int rawPc = msg.getProgramChangeNumber();
+            const int effPc = foldFcbBankNumber(rawPc, ignoreBanks);
+            desc = "PC " + juce::String(rawPc);
+            matchedCtrl = tpl.findControlMatchingMidi(MidiTriggerType::ProgramChange, ch, effPc);
+            if (ignoreBanks && rawPc >= 10 && rawPc <= 99)
+                bankNoteTag = " [Bank 0" + juce::String(rawPc / 10) + "]";
         }
         else
         {
             desc = msg.getDescription();
         }
 
-        const juce::String tplTag = (matchedCtrl != nullptr) ? ("  -> " + tpl.name + ": " + matchedCtrl->name) : "";
+        const juce::String tplTag = (matchedCtrl != nullptr)
+            ? ("  -> " + tpl.name + ": " + matchedCtrl->name + bankNoteTag)
+            : bankNoteTag;
         const juce::SpinLock::ScopedLockType sl(monitorLock);
         lastMidiSummary = "[" + deviceName + " Ch" + juce::String(ch) + "] " + desc + tplTag;
     }
@@ -384,7 +408,8 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
         {
             if (msg.isNoteOn(false))
             {
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, msg.getNoteNumber()))
+                const int effNote = foldFcbBankNumber(msg.getNoteNumber(), ignoreBanks);
+                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, effNote))
                 {
                     learned.type = MidiTriggerType::BoardTemplate;
                     learned.templateControl = match->name;
@@ -394,7 +419,7 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
                 else
                 {
                     learned.type = MidiTriggerType::Note;
-                    learned.number = msg.getNoteNumber();
+                    learned.number = effNote;
                     learned.midiChannel = ch;
                 }
                 captured = true;
@@ -418,7 +443,8 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
             }
             else if (msg.isProgramChange())
             {
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::ProgramChange, ch, msg.getProgramChangeNumber()))
+                const int effPc = foldFcbBankNumber(msg.getProgramChangeNumber(), ignoreBanks);
+                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::ProgramChange, ch, effPc))
                 {
                     learned.type = MidiTriggerType::BoardTemplate;
                     learned.templateControl = match->name;
@@ -428,7 +454,7 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
                 else
                 {
                     learned.type = MidiTriggerType::ProgramChange;
-                    learned.number = msg.getProgramChangeNumber();
+                    learned.number = effPc;
                     learned.midiChannel = ch;
                 }
                 captured = true;
@@ -493,10 +519,11 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
 
         if (effType == MidiTriggerType::Note)
         {
+            const int targetNote = foldFcbBankNumber(effNum, ignoreBanks);
             // Stock FCB1010 sends Note On (vel > 0) on press, and Note Off OR Note On (vel == 0) on release!
-            if (msg.isNoteOn(false) && msg.getNoteNumber() == effNum)
+            if (msg.isNoteOn(false) && foldFcbBankNumber(msg.getNoteNumber(), ignoreBanks) == targetNote)
                 audioEngine.triggerPedalPress(i);
-            else if (msg.isNoteOff(true) && msg.getNoteNumber() == effNum)
+            else if (msg.isNoteOff(true) && foldFcbBankNumber(msg.getNoteNumber(), ignoreBanks) == targetNote)
                 audioEngine.triggerPedalRelease(i);
         }
         else if (effType == MidiTriggerType::CC && msg.isController() &&
@@ -508,7 +535,7 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
                 audioEngine.triggerPedalRelease(i);
         }
         else if (effType == MidiTriggerType::ProgramChange && msg.isProgramChange() &&
-                 msg.getProgramChangeNumber() == effNum)
+                 foldFcbBankNumber(msg.getProgramChangeNumber(), ignoreBanks) == foldFcbBankNumber(effNum, ignoreBanks))
         {
             audioEngine.triggerPedalPress(i);
         }

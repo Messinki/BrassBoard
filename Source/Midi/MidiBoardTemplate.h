@@ -80,6 +80,9 @@ public:
 
     static juce::String loadActiveTemplateName();
     static void saveActiveTemplateName(const juce::String& name);
+
+    static bool loadIgnoreFcbBanks();
+    static void saveIgnoreFcbBanks(bool ignore);
 };
 
 } // namespace brassboard

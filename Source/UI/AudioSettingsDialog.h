@@ -41,6 +41,7 @@ private:
     std::unique_ptr<juce::AudioDeviceSelectorComponent> audioSelector;
     juce::Label latencyHeader;
     juce::Label midiHeader;
+    juce::ToggleButton ignoreFcbBanksToggle { "Ignore FCB1010 Banks (Banks 00-09 route Buttons 1-10 identically)" };
     juce::Label midiMonitorLabel;
     juce::TextButton refreshMidiButton { "Rescan MIDI" };
     juce::Viewport midiViewport;

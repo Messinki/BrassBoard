@@ -326,4 +326,24 @@ void MidiTemplateManager::saveActiveTemplateName(const juce::String& name)
     f.replaceWithText(name.trim().isNotEmpty() ? name.trim() : "FCB 1");
 }
 
+bool MidiTemplateManager::loadIgnoreFcbBanks()
+{
+    const auto f = AudioEngine::getAppDataDirectory().getChildFile("ignore_fcb_banks.txt");
+    if (f.existsAsFile())
+    {
+        const auto s = f.loadFileAsString().trim().toLowerCase();
+        if (s == "0" || s == "false" || s == "off")
+            return false;
+        if (s == "1" || s == "true" || s == "on")
+            return true;
+    }
+    return true; // Default ON: Buttons 1-10 behave identically across FCB1010 Banks 00-09
+}
+
+void MidiTemplateManager::saveIgnoreFcbBanks(bool ignore)
+{
+    const auto f = AudioEngine::getAppDataDirectory().getChildFile("ignore_fcb_banks.txt");
+    f.replaceWithText(ignore ? "1" : "0");
+}
+
 } // namespace brassboard

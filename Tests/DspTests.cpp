@@ -699,6 +699,60 @@ void testMidiBoardTemplatesAndBounceFilter()
     midi.processMidiMessage("OtherBoard", juce::MidiMessage::noteOn(2, 55, (juce::uint8)100));
     expect(engine.getPedalVisualState(6).isActive, "Switching board template remaps Button 7 dynamically without editing RigSet");
 
+    // Verify FCB1010 Bank-Agnostic mode (Banks 00-09: Notes 1/11/21..91 -> Button 1, 2/12..92 -> Button 2, 0/10..90 -> Button 10)
+    midi.setActiveTemplateForTesting(MidiBoardTemplate::createFcb1Default());
+    midi.resetNoteStates();
+    // Map Pedal 1 (index 0) as Momentary on pitch_slot; reset slot OFF first
+    {
+        auto p1 = engine.getFcbPedalsSnapshot()[0];
+        p1.action = PedalActionType::ToggleFxSlot;
+        p1.switchMode = PedalSwitchMode::Momentary;
+        p1.targetChannelId = rig.channels[0].id;
+        p1.targetSlotId = "pitch_slot";
+        engine.setFcbPedalConfig(0, p1);
+        engine.killAllTails();
+    }
+
+    // With Ignore FCB Banks ON: Button 1 across Banks 00, 01, 02, 05, 09 all activate & release Pedal 1!
+    midi.setIgnoreFcbBanks(true, false);
+    bool allBanksMatched = true;
+    for (int bank : { 0, 1, 2, 5, 9 })
+    {
+        const int noteBtn1 = bank * 10 + 1;
+        midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, noteBtn1, (juce::uint8)100));
+        if (!engine.getPedalVisualState(0).isActive) allBanksMatched = false;
+        midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, noteBtn1, (juce::uint8)0));
+        if (engine.getPedalVisualState(0).isActive) allBanksMatched = false;
+    }
+    expect(allBanksMatched, "Ignore FCB1010 Banks routes Button 1 (Notes 1, 11, 21, 51, 91) identically across Banks 00-09");
+
+    // Button 10 across Banks 00-09 (Notes 0, 10, 30, 70, 90) all trigger Pedal 10 (AllFxOff -> kills active Pedal 7!)
+    bool btn10BanksMatched = true;
+    for (int bank : { 0, 1, 3, 7, 9 })
+    {
+        engine.triggerPedalPress(6); // Turn slot ON via Pedal 7 toggle
+        if (!engine.getPedalVisualState(6).isActive) btn10BanksMatched = false;
+        const int noteBtn10 = bank * 10;
+        midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, noteBtn10, (juce::uint8)100));
+        midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, noteBtn10, (juce::uint8)0));
+        if (engine.getPedalVisualState(6).isActive) btn10BanksMatched = false;
+    }
+    expect(btn10BanksMatched, "Ignore FCB1010 Banks routes Button 10 (Notes 0, 10, 30, 70, 90) identically across Banks 00-09");
+
+    // Notes >= 100 are NOT folded even with Ignore FCB1010 Banks ON
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 101, (juce::uint8)100));
+    expect(!engine.getPedalVisualState(0).isActive, "Notes >= 100 (outside FCB Banks 00-09) are not folded onto Button 1");
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 101, (juce::uint8)0));
+
+    // With Ignore FCB Banks OFF: Bank 01+ notes (e.g. Note 11, Note 91) do NOT trigger Bank 00 Button 1!
+    midi.setIgnoreFcbBanks(false, false);
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 11, (juce::uint8)100));
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 91, (juce::uint8)100));
+    expect(!engine.getPedalVisualState(0).isActive, "With Ignore FCB1010 Banks OFF, Bank 01+ notes (11, 91) do not trigger Bank 00 Button 1");
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 11, (juce::uint8)0));
+    midi.processMidiMessage("Clarett 8Pre USB", juce::MidiMessage::noteOn(6, 91, (juce::uint8)0));
+    midi.setIgnoreFcbBanks(true, false);
+
     // Verify 10-minute stale MIDI warning state: not stale right after activity, stale after >= 10 mins, clears on MIDI!
     expect(!midi.isMidiSignalStale(), "MIDI signal is not stale immediately after receiving MIDI");
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
