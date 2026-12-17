@@ -1,0 +1,10 @@
+build/
+third_party/
+.DS_Store
+*.xcuserstate
+*.app/
+*.vst/
+*.vst3/
+*.component/
+*.au/
+*.dSYM/
