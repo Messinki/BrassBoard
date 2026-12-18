@@ -11,34 +11,39 @@ class PolyPitchShifterEditor : public juce::AudioProcessorEditor,
                                private juce::Timer
 {
 public:
+    static constexpr std::array<float, 13> kStagePresets = {
+        -24.0f, -12.0f, -7.0f, -5.0f, -4.0f, -3.0f, 0.0f, 3.0f, 4.0f, 5.0f, 7.0f, 12.0f, 24.0f
+    };
+    static constexpr std::array<const char*, 13> kStagePresetNames = {
+        "-24", "-12", "-7", "-5", "-4", "-3", "0", "+3", "+4", "+5", "+7", "+12", "+24"
+    };
+
     explicit PolyPitchShifterEditor(PolyPitchShifterProcessor& p)
         : AudioProcessorEditor(&p), processor(p)
     {
         setLookAndFeel(&lookAndFeel);
+        setResizable(true, true);
 
         titleLabel.setText("POLY PITCH SHIFTER", juce::dontSendNotification);
-        titleLabel.setFont(theme::makeFont(15.0f, true));
+        titleLabel.setFont(theme::makeFont(14.0f, true));
         titleLabel.setColour(juce::Label::textColourId, theme::accentBrass);
         addAndMakeVisible(titleLabel);
 
-        readoutLabel.setFont(theme::makeFont(18.0f, true, true));
+        readoutLabel.setFont(theme::makeFont(16.0f, true, true));
         readoutLabel.setColour(juce::Label::textColourId, theme::textPrimary);
         readoutLabel.setJustificationType(juce::Justification::centredRight);
         addAndMakeVisible(readoutLabel);
 
-        latencyLabel.setFont(theme::makeFont(11.0f, true, true));
+        latencyLabel.setFont(theme::makeFont(10.5f, true, true));
         latencyLabel.setColour(juce::Label::textColourId, theme::accentCyan);
         latencyLabel.setJustificationType(juce::Justification::centredRight);
         addAndMakeVisible(latencyLabel);
 
-        // 1-click Stage Interval Presets
-        static constexpr float presets[9] = { -24.0f, -12.0f, -7.0f, -5.0f, 0.0f, 5.0f, 7.0f, 12.0f, 24.0f };
-        static constexpr const char* presetNames[9] = { "-24", "-12", "-7", "-5", "0", "+5", "+7", "+12", "+24" };
-
-        for (int i = 0; i < 9; ++i)
+        // 1-click Stage Interval Presets (octaves, 5ths, 4ths, 3rds, unison)
+        for (size_t i = 0; i < kStagePresets.size(); ++i)
         {
-            auto* btn = presetButtons.add(new juce::TextButton(presetNames[i]));
-            const float semi = presets[i];
+            auto* btn = presetButtons.add(new juce::TextButton(kStagePresetNames[i]));
+            const float semi = kStagePresets[i];
             btn->onClick = [this, semi]()
             {
                 if (auto* param = processor.getAPVTS().getParameter("semitones"))
@@ -55,7 +60,7 @@ public:
             addAndMakeVisible(lbl);
 
             s.setSliderStyle(juce::Slider::LinearHorizontal);
-            s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 64, 22);
+            s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 22);
             s.setTextValueSuffix(suffix);
             addAndMakeVisible(s);
         };
@@ -90,7 +95,7 @@ public:
         modeAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(vts, "mode", modeBox);
 
         updateReadout();
-        setSize(470, 326);
+        setSize(580, 250);
         startTimerHz(15);
     }
 
@@ -102,56 +107,81 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(theme::bgDeep);
-        auto card = getLocalBounds().reduced(10).toFloat();
-        g.setColour(theme::bgPanel);
-        g.fillRoundedRectangle(card, 12.0f);
-        g.setColour(theme::borderSubtle);
-        g.drawRoundedRectangle(card, 12.0f, 1.0f);
+        g.fillAll(theme::bgCard);
     }
 
     void resized() override
     {
-        auto area = getLocalBounds().reduced(22, 18);
+        auto area = getLocalBounds().reduced(14, 10);
 
-        auto head = area.removeFromTop(28);
-        titleLabel.setBounds(head.removeFromLeft(185));
+        auto head = area.removeFromTop(24);
+        titleLabel.setBounds(head.removeFromLeft(175));
         readoutLabel.setBounds(head);
 
-        auto sub = area.removeFromTop(18);
+        auto sub = area.removeFromTop(16);
         latencyLabel.setBounds(sub);
-        area.removeFromTop(8);
+        area.removeFromTop(6);
 
-        // Quick preset buttons row
+        // Quick preset buttons row (all 13 stage intervals)
         auto pRow = area.removeFromTop(26);
-        const int gap = 4;
-        const int btnW = (pRow.getWidth() - gap * 8) / 9;
-        for (int i = 0; i < presetButtons.size(); ++i)
+        const int count = presetButtons.size();
+        const int gap = 3;
+        const int btnW = std::max(24, (pRow.getWidth() - gap * (count - 1)) / std::max(1, count));
+        for (int i = 0; i < count; ++i)
         {
-            presetButtons[i]->setBounds(pRow.removeFromLeft(btnW));
-            if (i < 8) pRow.removeFromLeft(gap);
+            const int w = (i + 1 == count) ? pRow.getWidth() : btnW;
+            presetButtons[i]->setBounds(pRow.removeFromLeft(w));
+            if (i + 1 < count)
+                pRow.removeFromLeft(gap);
         }
-        area.removeFromTop(12);
+        area.removeFromTop(10);
 
-        auto sliderRow = [&](juce::Label& lbl, juce::Component& comp)
+        auto layoutRow = [](juce::Rectangle<int>& col, juce::Label& lbl, juce::Component& comp, int lblW)
         {
-            auto r = area.removeFromTop(26);
-            lbl.setBounds(r.removeFromLeft(98));
+            auto r = col.removeFromTop(26);
+            lbl.setBounds(r.removeFromLeft(lblW));
             comp.setBounds(r);
-            area.removeFromTop(7);
+            col.removeFromTop(7);
         };
 
-        sliderRow(semiLbl, semiSlider);
-        sliderRow(fineLbl, fineSlider);
-        sliderRow(spreadLbl, spreadSlider);
-        sliderRow(toneLbl, toneSlider);
-        sliderRow(mixLbl, mixSlider);
+        if (area.getWidth() >= 520)
+        {
+            // Wide docked layout: clean 2-column studio grid!
+            const int colGap = 16;
+            const int halfW = (area.getWidth() - colGap) / 2;
+            auto leftCol = area.removeFromLeft(halfW);
+            area.removeFromLeft(colGap);
+            auto rightCol = area;
 
-        auto bottom = area.removeFromTop(26);
-        modeLbl.setBounds(bottom.removeFromLeft(98));
-        snapToggle.setBounds(bottom.removeFromRight(130));
-        bottom.removeFromRight(8);
-        modeBox.setBounds(bottom);
+            layoutRow(leftCol, semiLbl, semiSlider, 78);
+            layoutRow(leftCol, fineLbl, fineSlider, 78);
+            auto modeRow = leftCol.removeFromTop(26);
+            modeLbl.setBounds(modeRow.removeFromLeft(78));
+            modeBox.setBounds(modeRow);
+            leftCol.removeFromTop(6);
+            auto snapRow = leftCol.removeFromTop(22);
+            snapRow.removeFromLeft(78);
+            snapToggle.setBounds(snapRow);
+
+            layoutRow(rightCol, spreadLbl, spreadSlider, 88);
+            layoutRow(rightCol, toneLbl, toneSlider, 88);
+            layoutRow(rightCol, mixLbl, mixSlider, 88);
+        }
+        else
+        {
+            // Narrow layout (e.g. compact floating window)
+            layoutRow(area, semiLbl, semiSlider, 92);
+            layoutRow(area, fineLbl, fineSlider, 92);
+            layoutRow(area, spreadLbl, spreadSlider, 92);
+            layoutRow(area, toneLbl, toneSlider, 92);
+            layoutRow(area, mixLbl, mixSlider, 92);
+
+            auto bottom = area.removeFromTop(26);
+            modeLbl.setBounds(bottom.removeFromLeft(92));
+            snapToggle.setBounds(bottom.removeFromRight(124));
+            bottom.removeFromRight(6);
+            modeBox.setBounds(bottom);
+        }
     }
 
 private:
@@ -182,14 +212,13 @@ private:
                              juce::String(processor.getEstimatedLatencyMs(), 1) + " ms",
                              juce::dontSendNotification);
 
-        static constexpr float presets[9] = { -24.0f, -12.0f, -7.0f, -5.0f, 0.0f, 5.0f, 7.0f, 12.0f, 24.0f };
-        for (int i = 0; i < presetButtons.size(); ++i)
+        for (size_t i = 0; i < kStagePresets.size(); ++i)
         {
-            const bool active = std::abs(semi - presets[i]) < 0.2f;
-            presetButtons[i]->setColour(juce::TextButton::buttonColourId,
-                                        active ? theme::accentCyan.withAlpha(0.28f) : theme::bgCard);
-            presetButtons[i]->setColour(juce::TextButton::textColourOffId,
-                                        active ? theme::accentCyan : theme::textPrimary);
+            const bool active = std::abs(semi - kStagePresets[i]) < 0.2f;
+            presetButtons[static_cast<int>(i)]->setColour(juce::TextButton::buttonColourId,
+                                                          active ? theme::accentCyan.withAlpha(0.28f) : theme::bgPanel);
+            presetButtons[static_cast<int>(i)]->setColour(juce::TextButton::textColourOffId,
+                                                          active ? theme::accentCyan : theme::textPrimary);
         }
     }
 

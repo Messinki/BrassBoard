@@ -2,6 +2,7 @@
 
 #include "Model/RigModels.h"
 #include "Audio/ChannelStrip.h"
+#include "Audio/PluginCatalog.h"
 #include "Audio/TempoClock.h"
 #include "Audio/TunerEngine.h"
 #include <juce_audio_devices/juce_audio_devices.h>
@@ -10,8 +11,6 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <set>
-#include <thread>
 #include <vector>
 
 namespace brassboard {
@@ -38,8 +37,13 @@ struct PedalVisualState
 
 /**
  * Central real-time audio engine and AU/VST3 plugin host.
- * Owns CoreAudio device setup, KnownPluginList cache, multi-channel ChannelStrips,
+ * Owns CoreAudio device setup, PluginCatalog, multi-channel ChannelStrips,
  * master TempoClock (AudioPlayHead), and TunerEngine.
+ *
+ * Threading model (Performance Mode prioritized):
+ * - All runtime swaps (`swapRuntime`) hold `deviceManager.getAudioCallbackLock()` so
+ *   `audioDeviceIOCallbackWithContext` runs lock-free with zero allocations and never
+ *   destroys old runtime graphs or plugins on the real-time audio thread.
  */
 class AudioEngine : public juce::AudioIODeviceCallback
 {
@@ -55,43 +59,48 @@ public:
     juce::StringArray getInputChannelNames() const;
     juce::StringArray getOutputChannelNames() const;
 
-    // AU & VST3 plugin hosting + scanning
-    juce::AudioPluginFormatManager& getPluginFormatManager() noexcept { return formatManager; }
-    juce::KnownPluginList& getKnownPlugins() noexcept { return knownPlugins; }
+    // Plugin catalog (AU, VST3, and built-in BrassBoard DSP)
+    PluginCatalog& getPluginCatalog() noexcept { return pluginCatalog; }
+    const PluginCatalog& getPluginCatalog() const noexcept { return pluginCatalog; }
 
-    void loadCachedPluginList();
-    void saveCachedPluginList() const;
-
-    /**
-     * Scans installed AU and VST3 plugins on macOS.
-     * If `priorityFilter` is non-empty, only matching plugins are scanned (fast startup).
-     * If `includeInstruments` is false, audio effects only are added.
-     */
+    juce::AudioPluginFormatManager& getPluginFormatManager() noexcept { return pluginCatalog.getFormatManager(); }
+    juce::KnownPluginList& getKnownPlugins() noexcept { return pluginCatalog.getKnownPlugins(); }
+    void loadCachedPluginList() { pluginCatalog.loadCachedPluginList(); }
+    void saveCachedPluginList() const { pluginCatalog.saveCachedPluginList(); }
     int scanPlugins(const juce::StringArray& priorityFilter = {},
-                    std::function<void(const juce::String&)> progressCallback = nullptr);
-
+                    std::function<void(const juce::String&)> progressCallback = nullptr)
+    {
+        return pluginCatalog.scanPlugins(priorityFilter, std::move(progressCallback));
+    }
     void startBackgroundFullScan(std::function<void(const juce::String&)> onProgress = nullptr,
-                                 std::function<void(int)> onFinished = nullptr);
-    bool isScanningPlugins() const noexcept { return scanningInProgress.load(std::memory_order_relaxed); }
+                                 std::function<void(int)> onFinished = nullptr)
+    {
+        pluginCatalog.startBackgroundFullScan(std::move(onProgress), std::move(onFinished));
+    }
+    bool isScanningPlugins() const noexcept { return pluginCatalog.isScanningPlugins(); }
 
-    // Persistent Starred / Favorite plugins (always shown first in the plugin picker!)
-    static juce::String makePluginStarKey(const juce::PluginDescription& desc);
-    bool isPluginStarred(const juce::PluginDescription& desc) const;
-    void setPluginStarred(const juce::PluginDescription& desc, bool starred);
-    bool togglePluginStarred(const juce::PluginDescription& desc);
-    std::vector<juce::PluginDescription> getSortedPlugins(bool starredFirst = true) const;
-    void loadStarredPlugins();
-    void saveStarredPlugins() const;
+    static juce::String makePluginStarKey(const juce::PluginDescription& desc) { return PluginCatalog::makePluginStarKey(desc); }
+    bool isPluginStarred(const juce::PluginDescription& desc) const { return pluginCatalog.isPluginStarred(desc); }
+    void setPluginStarred(const juce::PluginDescription& desc, bool starred) { pluginCatalog.setPluginStarred(desc, starred); }
+    bool togglePluginStarred(const juce::PluginDescription& desc) { return pluginCatalog.togglePluginStarred(desc); }
+    std::vector<juce::PluginDescription> getSortedPlugins(bool starredFirst = true) const { return pluginCatalog.getSortedPlugins(starredFirst); }
+    void loadStarredPlugins() { pluginCatalog.loadStarredPlugins(); }
+    void saveStarredPlugins() const { pluginCatalog.saveStarredPlugins(); }
 
     std::optional<juce::PluginDescription> findPluginByName(const juce::String& nameContains,
-                                                            const juce::String& preferredFormat = {}) const;
+                                                            const juce::String& preferredFormat = {}) const
+    {
+        return pluginCatalog.findPluginByName(nameContains, preferredFormat);
+    }
 
-    // Built-in BrassBoard DSP plugins (e.g. Poly Pitch Shifter)
-    static std::vector<juce::PluginDescription> getBuiltInPluginDescriptions();
+    static std::vector<juce::PluginDescription> getBuiltInPluginDescriptions() { return PluginCatalog::getBuiltInPluginDescriptions(); }
     std::unique_ptr<juce::AudioProcessor> createProcessorForDescription(const juce::PluginDescription& desc,
                                                                         double sampleRate,
                                                                         int blockSize,
-                                                                        juce::String& outError) const;
+                                                                        juce::String& outError) const
+    {
+        return pluginCatalog.createProcessorForDescription(desc, sampleRate, blockSize, outError);
+    }
 
     // RigSet management (call from message thread; swaps cleanly into audio thread)
     bool loadRigSet(const RigSet& newSet, juce::String* outWarnings = nullptr);
@@ -111,7 +120,6 @@ public:
                                bool autoSetWetOnly = true,
                                juce::String* outError = nullptr);
     bool removePluginSlot(const juce::String& channelId, const juce::String& slotId);
-    bool movePluginSlot(const juce::String& channelId, const juce::String& slotId, int delta);
     bool addPatchConnection(const juce::String& channelId, const juce::String& fromNodeId, const juce::String& toNodeId);
     bool removePatchConnection(const juce::String& channelId, const juce::String& fromNodeId, const juce::String& toNodeId);
     void setNodePosition(const juce::String& channelId, const juce::String& nodeId, float x, float y);
@@ -121,6 +129,7 @@ public:
 
     // Live runtime updates (thread-safe)
     void syncConfigParametersToRuntime();
+    void syncDerivedSlotRoles(bool applyTransitionsToLiveSlots = false);
     void triggerPedalPress(int pedalIndex0to9);
     void triggerPedalRelease(int pedalIndex0to9);
     void setExpressionPedalValue(int expIndex0to1, float normalized01);
@@ -171,18 +180,11 @@ private:
     };
 
     juce::AudioDeviceManager deviceManager;
-    juce::AudioPluginFormatManager formatManager;
-    juce::KnownPluginList knownPlugins;
-    mutable juce::CriticalSection pluginListLock;
-
-    std::set<juce::String> starredPluginKeys;
-    bool hasSavedStarsFile = false;
-    std::atomic<bool> scanningInProgress { false };
-    std::atomic<bool> cancelScanRequested { false };
-    std::thread backgroundScanThread;
+    PluginCatalog pluginCatalog;
 
     TempoClock tempoClock;
     TunerEngine tunerEngine;
+    std::vector<float> tunerAccumScratch;
 
     RigSet activeConfig;
     mutable juce::SpinLock midiConfigLock;
@@ -203,8 +205,13 @@ private:
     std::atomic<double> lastTapTimestampMs { 0.0 };
 
     std::shared_ptr<ActiveRuntime> getRuntimeSnapshot() const;
-    void swapRuntime(std::shared_ptr<ActiveRuntime> newRuntime);
-    void rebuildRuntimeTopologyKeepingLiveSlots();
+    void swapRuntime(std::shared_ptr<ActiveRuntime> newRuntime,
+                     bool releaseOldChannels,
+                     bool applyFadeIn);
+    void rebuildRuntimeKeepingLiveSlots(const juce::String& addToChannelId = {},
+                                        std::shared_ptr<FxSlotNode> addedSlot = nullptr,
+                                        const juce::String& removeSlotId = {},
+                                        std::shared_ptr<FxSlotNode>* outRemovedSlot = nullptr);
     void applyInitialPedalStates();
 };
 

@@ -48,12 +48,6 @@ public:
     bool setActiveTemplateByName(const juce::String& name);
     void setActiveTemplateForTesting(const MidiBoardTemplate& tpl);
 
-    // Resolves a MidiTrigger (including BoardTemplate -> underlying Note/CC/PC + channel + number)
-    bool resolveTrigger(const MidiTrigger& trig,
-                        MidiTriggerType& outType,
-                        int& outChannel,
-                        int& outNumber) const;
-
     // Ignore FCB1010 bank selection (Banks 00-09 send notes 0..99 where note % 10 identifies Buttons 1-10)
     bool isIgnoringFcbBanks() const noexcept { return ignoreFcbBanks.load(std::memory_order_relaxed); }
     void setIgnoreFcbBanks(bool ignore, bool persist = true);
@@ -96,8 +90,12 @@ private:
 
     mutable juce::SpinLock templateLock;
     std::vector<MidiBoardTemplate> templates;
-    MidiBoardTemplate activeTemplate;
+    std::shared_ptr<const MidiBoardTemplate> activeTemplatePtr {
+        std::make_shared<const MidiBoardTemplate>(MidiBoardTemplate::createFcb1Default())
+    };
     std::atomic<bool> ignoreFcbBanks { true };
+
+    std::shared_ptr<const MidiBoardTemplate> getActiveTemplateSnapshot() const;
 
     // Active-note bounce filter: [channel 0..15][note 0..127] = true while note is currently held
     mutable juce::SpinLock noteStateLock;

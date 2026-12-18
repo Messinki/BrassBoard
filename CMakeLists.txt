@@ -14,16 +14,21 @@ add_library(BrassBoardCore STATIC
     Source/Model/RigModels.h
     Source/Model/RigSerializer.h
     Source/Model/RigSerializer.cpp
+    Source/Audio/ButterworthHighPass.h
     Source/Audio/TunerEngine.h
     Source/Audio/TunerEngine.cpp
     Source/Audio/TempoClock.h
     Source/Audio/TempoClock.cpp
     Source/Audio/FxSlotNode.h
     Source/Audio/FxSlotNode.cpp
+    Source/Audio/HighPassFilterProcessor.h
+    Source/Audio/HighPassFilterProcessor.cpp
     Source/Audio/PolyPitchShifterProcessor.h
     Source/Audio/PolyPitchShifterProcessor.cpp
     Source/Audio/ChannelStrip.h
     Source/Audio/ChannelStrip.cpp
+    Source/Audio/PluginCatalog.h
+    Source/Audio/PluginCatalog.cpp
     Source/Audio/AudioEngine.h
     Source/Audio/AudioEngine.cpp
     Source/Midi/MidiBoardTemplate.h
@@ -81,18 +86,25 @@ juce_add_gui_app(BrassBoard
 target_sources(BrassBoard PRIVATE
     Source/Main.cpp
     Source/UI/Theme.h
+    Source/UI/UiHelpers.h
     Source/UI/TunerComponent.h
     Source/UI/TunerComponent.cpp
     Source/UI/FcbBoardComponent.h
     Source/UI/FcbBoardComponent.cpp
     Source/UI/PerformanceView.h
     Source/UI/PerformanceView.cpp
+    Source/UI/ChannelNodeSidebar.h
+    Source/UI/ChannelNodeSidebar.cpp
+    Source/UI/PedalMapperPanel.h
+    Source/UI/PedalMapperPanel.cpp
     Source/UI/EditView.h
     Source/UI/EditView.cpp
     Source/UI/PatchGraphComponent.h
     Source/UI/PatchGraphComponent.cpp
     Source/UI/PluginBrowserDialog.h
     Source/UI/PluginBrowserDialog.cpp
+    Source/UI/PluginDockComponent.h
+    Source/UI/PluginDockComponent.mm
     Source/UI/PluginWindowManager.h
     Source/UI/PluginWindowManager.cpp
     Source/UI/AudioSettingsDialog.h

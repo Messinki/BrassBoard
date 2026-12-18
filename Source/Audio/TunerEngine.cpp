@@ -186,8 +186,15 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
         return false;
 
     const int halfWindow = windowSize / 2;
-    std::vector<float> diff(static_cast<size_t>(maxTau + 2), 0.0f);
-    std::vector<float> cmnd(static_cast<size_t>(maxTau + 2), 1.0f);
+    constexpr int kMaxStackTau = 2048; // Covers up to windowSize == 4096 with zero heap allocation
+    std::array<float, static_cast<size_t>(kMaxStackTau + 2)> cmndStack {};
+    std::vector<float> cmndHeap;
+    float* cmnd = cmndStack.data();
+    if (maxTau > kMaxStackTau)
+    {
+        cmndHeap.assign(static_cast<size_t>(maxTau + 2), 1.0f);
+        cmnd = cmndHeap.data();
+    }
 
     // Step 1 & 2: Difference function d(tau) and Cumulative Mean Normalized Difference d'(tau)
     float runningSum = 0.0f;
@@ -200,9 +207,8 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
             const float delta = buffer[j] - buffer[j + tau];
             sum += delta * delta;
         }
-        diff[static_cast<size_t>(tau)] = sum;
         runningSum += sum;
-        cmnd[static_cast<size_t>(tau)] = (runningSum > 1e-12f)
+        cmnd[tau] = (runningSum > 1e-12f)
             ? (sum * static_cast<float>(tau) / runningSum)
             : 1.0f;
     }
@@ -212,9 +218,9 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
     int bestTau = -1;
     for (int tau = minTau; tau <= maxTau; ++tau)
     {
-        if (cmnd[static_cast<size_t>(tau)] < yinThreshold)
+        if (cmnd[tau] < yinThreshold)
         {
-            while (tau + 1 <= maxTau && cmnd[static_cast<size_t>(tau + 1)] < cmnd[static_cast<size_t>(tau)])
+            while (tau + 1 <= maxTau && cmnd[tau + 1] < cmnd[tau])
                 ++tau;
             bestTau = tau;
             break;
@@ -227,9 +233,9 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
         float minVal = 1.0f;
         for (int tau = minTau; tau <= maxTau; ++tau)
         {
-            if (cmnd[static_cast<size_t>(tau)] < minVal)
+            if (cmnd[tau] < minVal)
             {
-                minVal = cmnd[static_cast<size_t>(tau)];
+                minVal = cmnd[tau];
                 bestTau = tau;
             }
         }
@@ -241,9 +247,9 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
     float refinedTau = static_cast<float>(bestTau);
     if (bestTau > 1 && bestTau < maxTau)
     {
-        const float s0 = cmnd[static_cast<size_t>(bestTau - 1)];
-        const float s1 = cmnd[static_cast<size_t>(bestTau)];
-        const float s2 = cmnd[static_cast<size_t>(bestTau + 1)];
+        const float s0 = cmnd[bestTau - 1];
+        const float s1 = cmnd[bestTau];
+        const float s2 = cmnd[bestTau + 1];
         const float denom = 2.0f * (2.0f * s1 - s2 - s0);
         if (std::abs(denom) > 1e-9f)
             refinedTau += (s2 - s0) / denom;
@@ -253,7 +259,7 @@ bool TunerEngine::detectPitchYin(const float* buffer, int windowSize, double sam
         return false;
 
     outFreqHz = static_cast<float>(sampleRate / static_cast<double>(refinedTau));
-    outConfidence = juce::jlimit(0.0f, 1.0f, 1.0f - cmnd[static_cast<size_t>(bestTau)]);
+    outConfidence = juce::jlimit(0.0f, 1.0f, 1.0f - cmnd[bestTau]);
     return (outFreqHz >= 65.0f && outFreqHz <= 2100.0f);
 }
 

@@ -33,6 +33,7 @@ public:
 
     std::function<void(const juce::String& nodeId)> onNodeSelected;
     std::function<void()> onGraphMutated;
+    std::function<void(const juce::String& slotId)> onBeforeRemoveSlot;
 
     void paint(juce::Graphics& g) override;
     void mouseMove(const juce::MouseEvent& e) override;
@@ -65,7 +66,7 @@ private:
     AudioEngine& audioEngine;
     PluginWindowManager& windowManager;
     juce::String channelId;
-    juce::String selectedNodeId = kNodeInputHpf;
+    juce::String selectedNodeId = kNodeDryIn;
 
     // Drag states
     juce::String draggingNodeId;

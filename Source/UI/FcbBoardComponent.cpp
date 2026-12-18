@@ -254,10 +254,10 @@ juce::String FcbBoardComponent::buildExpressionTargetSummary(const ExpressionPed
                     {
                         if (auto liveSlot = audioEngine.findLiveSlot(ch.id, s.id))
                             if (auto* pitch = dynamic_cast<PolyPitchShifterProcessor*>(liveSlot->getProcessor()))
-                                return s.displayName + " (" + PolyPitchShifterProcessor::formatPitchSummary(pitch->getCurrentSemitones(), true) + ") Send";
-                        return s.displayName + " Send";
+                                return s.displayName + " (" + PolyPitchShifterProcessor::formatPitchSummary(pitch->getCurrentSemitones(), true) + ") In";
+                        return s.displayName + " In";
                     }
-            return "FX Send";
+            return "Input Vol";
         case ExpressionTargetType::SlotWetGain:
             for (const auto& ch : rig.channels)
                 for (const auto& s : ch.fxChain)
@@ -265,10 +265,10 @@ juce::String FcbBoardComponent::buildExpressionTargetSummary(const ExpressionPed
                     {
                         if (auto liveSlot = audioEngine.findLiveSlot(ch.id, s.id))
                             if (auto* pitch = dynamic_cast<PolyPitchShifterProcessor*>(liveSlot->getProcessor()))
-                                return s.displayName + " (" + PolyPitchShifterProcessor::formatPitchSummary(pitch->getCurrentSemitones(), true) + ") Gate";
-                        return s.displayName + " Gate";
+                                return s.displayName + " (" + PolyPitchShifterProcessor::formatPitchSummary(pitch->getCurrentSemitones(), true) + ") Out";
+                        return s.displayName + " Out";
                     }
-            return "FX Gate";
+            return "Output Vol";
         case ExpressionTargetType::PluginParameter:
             return cfg.targetParamName.isNotEmpty() ? cfg.targetParamName : "Plugin Param";
     }
@@ -384,8 +384,8 @@ void FcbBoardComponent::drawPedalAvatar(juce::Graphics& g,
         if (cfg.action == PedalActionType::ToggleFxSlot && effectiveCutoff == CutoffMode::HardCutoffFlush)
         {
             headerRow.removeFromRight(4.0f);
-            const juce::String gateTag = cfg.resetTailsOnGateClose ? "GATE+R" : "GATE";
-            const float gateW = cfg.resetTailsOnGateClose ? 48.0f : 38.0f;
+            const juce::String gateTag = cfg.resetTailsOnGateClose ? "OUT+R" : "OUT";
+            const float gateW = cfg.resetTailsOnGateClose ? 46.0f : 34.0f;
             auto cutPill = headerRow.removeFromRight(gateW).reduced(0.0f, 3.0f);
             g.setColour(theme::accentRed.withAlpha(0.24f));
             g.fillRoundedRectangle(cutPill, 5.0f);

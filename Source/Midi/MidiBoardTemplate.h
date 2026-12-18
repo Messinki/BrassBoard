@@ -50,7 +50,6 @@ struct MidiBoardTemplate
     const MidiTemplateControl* findControlMatchingMidi(MidiTriggerType type, int channel, int number) const;
 
     juce::String toText() const;
-    juce::String toCompactSummary() const;
 
     static bool parseFromText(const juce::String& templateName,
                               const juce::String& text,

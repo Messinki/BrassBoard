@@ -1,6 +1,7 @@
 #include "Audio/AudioEngine.h"
 #include "Audio/ChannelStrip.h"
 #include "Audio/FxSlotNode.h"
+#include "Audio/HighPassFilterProcessor.h"
 #include "Audio/PolyPitchShifterProcessor.h"
 #include "Audio/TempoClock.h"
 #include "Audio/TunerEngine.h"
@@ -121,67 +122,6 @@ private:
     float feedback;
     std::vector<float> ringL, ringR;
     int pos = 0;
-};
-
-// Mock plugin with latency that passes unity dry + 0.3 wet (tests SubtractSlotDry PDC)
-class MockDryPlusWetWithLatency : public juce::AudioProcessor
-{
-public:
-    explicit MockDryPlusWetWithLatency(int lat)
-        : AudioProcessor(BusesProperties()
-                             .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                             .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-          latency(lat)
-    {
-        setLatencySamples(lat);
-        ringL.assign(static_cast<size_t>(lat + 1), 0.0f);
-        ringR.assign(static_cast<size_t>(lat + 1), 0.0f);
-    }
-
-    const juce::String getName() const override { return "MockDryPlusWetLatency"; }
-    void prepareToPlay(double, int) override { reset(); }
-    void releaseResources() override {}
-    void reset() override
-    {
-        std::fill(ringL.begin(), ringL.end(), 0.0f);
-        std::fill(ringR.begin(), ringR.end(), 0.0f);
-        wp = 0;
-    }
-
-    void processBlock(juce::AudioBuffer<float>& buf, juce::MidiBuffer&) override
-    {
-        const int sz = static_cast<int>(ringL.size());
-        auto* l = buf.getWritePointer(0);
-        auto* r = buf.getWritePointer(std::min(1, buf.getNumChannels() - 1));
-        for (int i = 0; i < buf.getNumSamples(); ++i)
-        {
-            ringL[static_cast<size_t>(wp)] = l[i];
-            ringR[static_cast<size_t>(wp)] = r[i];
-            const int rp = (wp - latency + sz) % sz;
-            // Passes 1.0*delayedDry + 0.3*delayedDry = 1.3*delayedDry
-            l[i] = ringL[static_cast<size_t>(rp)] * 1.3f;
-            r[i] = ringR[static_cast<size_t>(rp)] * 1.3f;
-            wp = (wp + 1) % sz;
-        }
-    }
-
-    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
-    bool hasEditor() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
-    bool acceptsMidi() const override { return false; }
-    bool producesMidi() const override { return false; }
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return {}; }
-    void changeProgramName(int, const juce::String&) override {}
-    void getStateInformation(juce::MemoryBlock&) override {}
-    void setStateInformation(const void*, int) override {}
-
-private:
-    int latency;
-    std::vector<float> ringL, ringR;
-    int wp = 0;
 };
 
 void testPolarityFlipDryRemovalAndSeriesStacking()
@@ -320,6 +260,181 @@ void testAlwaysOnHighPassFilterAndModularGraph()
         expect(gain440Hz > 0.97f, "Always-on 100Hz 24dB/oct HPF passes 440 Hz trumpet at unity (gain=" + std::to_string(gain440Hz) + ")");
     }
 
+    // 1b. Test Default Inline Input HPF WITHOUT any kNodeInputHpf node in patchConnections!
+    {
+        InputChannelConfig ch;
+        ch.id = "inline_hpf_ch";
+        ch.hpfEnabled = true;
+        ch.hpfCutoffHz = 100.0f;
+        ch.hpfSlopeDb = 24;
+        ch.removeDryPolarityFlip = true;
+
+        FxSlotConfig unityWet;
+        unityWet.id = "wet1";
+        unityWet.startEnabled = true;
+        ch.patchConnections = {
+            { kNodeDryIn, "wet1" },
+            { "wet1", kNodeWetOut }
+        };
+
+        ChannelStrip strip(ch);
+        strip.addSlot(std::make_shared<FxSlotNode>(unityWet, std::make_unique<MockWetGainProcessor>(1.0f)));
+        strip.prepareToPlay(48000.0, 256, &clock);
+
+        auto measureSine = [&](double freqHz, bool auditionDry) -> float
+        {
+            juce::AudioBuffer<float> inB(1, 256), outB(2, 256);
+            const float* inP[1] = { inB.getReadPointer(0) };
+            float* outP[2] = { outB.getWritePointer(0), outB.getWritePointer(1) };
+            float peak = 0.0f;
+            int sc = 0;
+            for (int b = 0; b < 30; ++b)
+            {
+                for (int i = 0; i < 256; ++i, ++sc)
+                    inB.setSample(0, i, std::sin(2.0f * juce::MathConstants<float>::pi * static_cast<float>(freqHz) * static_cast<float>(sc) / 48000.0f));
+                juce::FloatVectorOperations::clear(outP[0], 256);
+                juce::FloatVectorOperations::clear(outP[1], 256);
+                strip.processBlock(inP, 1, outP, 2, 256, auditionDry, nullptr);
+                if (b >= 22)
+                    peak = std::max(peak, outB.getMagnitude(0, 0, 256));
+            }
+            return peak;
+        };
+
+        const float gain35Hz = measureSine(35.0, false);
+        const float gain440Hz = measureSine(440.0, false);
+        expect(gain35Hz < 0.03f, "Default inline HPF (no HPF node in graph) attenuates 35 Hz rumble (gain=" + std::to_string(gain35Hz) + ")");
+        expect(gain440Hz > 0.97f, "Default inline HPF (no HPF node in graph) passes 440 Hz at unity (gain=" + std::to_string(gain440Hz) + ")");
+    }
+
+    // 1c. Test Built-in High-Pass Filter Node (HighPassFilterProcessor) DSP, slope, bypass, and state persistence
+    {
+        auto builtIns = AudioEngine::getBuiltInPluginDescriptions();
+        bool foundHpfDesc = false;
+        for (const auto& d : builtIns)
+            if (d.fileOrIdentifier == HighPassFilterProcessor::kBuiltinIdentifier)
+                foundHpfDesc = true;
+        expect(foundHpfDesc, "AudioEngine exposes Built-in High-Pass Filter node in plugin catalog");
+
+        HighPassFilterProcessor hpf;
+        hpf.prepareToPlay(48000.0, 256);
+        hpf.setFilterActive(true);
+        hpf.setCutoffHz(200.0f);
+        hpf.setSlopeDb(24);
+
+        auto measureHpfProc = [&](double freqHz) -> float
+        {
+            juce::AudioBuffer<float> buf(2, 256);
+            juce::MidiBuffer midi;
+            float peak = 0.0f;
+            int sc = 0;
+            for (int b = 0; b < 30; ++b)
+            {
+                for (int i = 0; i < 256; ++i, ++sc)
+                {
+                    const float s = std::sin(2.0f * juce::MathConstants<float>::pi * static_cast<float>(freqHz) * static_cast<float>(sc) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                hpf.processBlock(buf, midi);
+                if (b >= 22)
+                    peak = std::max(peak, buf.getMagnitude(0, 0, 256));
+            }
+            return peak;
+        };
+
+        const float g50_24db = measureHpfProc(50.0);
+        const float g1000_24db = measureHpfProc(1000.0);
+        hpf.setSlopeDb(12);
+        const float g50_12db = measureHpfProc(50.0);
+        hpf.setFilterActive(false);
+        const float g50_bypass = measureHpfProc(50.0);
+
+        expect(g50_24db < 0.02f && g1000_24db > 0.98f,
+               "Built-in High-Pass Filter node (200Hz, 24dB/oct) cuts 50Hz (" + std::to_string(g50_24db) + ") and passes 1kHz (" + std::to_string(g1000_24db) + ")");
+        expect(g50_12db > g50_24db * 3.0f && g50_12db < 0.15f,
+               "Built-in High-Pass Filter node 12 dB/oct slope is gentler than 24 dB/oct at 50Hz (12dB=" + std::to_string(g50_12db) + ")");
+        expect(g50_bypass > 0.98f,
+               "Built-in High-Pass Filter node bypass passes 50Hz at unity (gain=" + std::to_string(g50_bypass) + ")");
+
+        // State save & restore check
+        hpf.setFilterActive(true);
+        hpf.setCutoffHz(145.0f);
+        hpf.setSlopeDb(12);
+        juce::MemoryBlock state;
+        hpf.getStateInformation(state);
+
+        HighPassFilterProcessor restored;
+        restored.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        expect(restored.isFilterActive() && std::abs(restored.getCutoffHz() - 145.0f) < 0.5f && restored.getSlopeDb() == 12,
+               "Built-in High-Pass Filter node state round-trips cleanly");
+
+        // Verify derived slot role: unmapped node is Always-On; mapping button/expression volume makes it Pedal-Controlled;
+        // mapping PluginParameter alone keeps it Always-On; unassigning returns it to Always-On!
+        AudioEngine engine;
+        const auto chId = engine.getActiveRigSetConfig().channels.front().id;
+        const auto hpfSlotId = engine.addPluginSlot(chId, HighPassFilterProcessor::createPluginDescription(), false);
+        auto liveHpf = engine.findLiveSlot(chId, hpfSlotId);
+        expect(liveHpf != nullptr && liveHpf->isAlwaysOnUtility()
+               && dynamic_cast<HighPassFilterProcessor*>(liveHpf->getProcessor()) != nullptr,
+               "Unmapped Built-in High-Pass Filter node is automatically Always-On");
+
+        // Map Exp B -> PluginParameter (cutoff sweep): still Always-On!
+        auto expB = engine.getExpressionPedalsSnapshot()[1];
+        expB.targetType = ExpressionTargetType::PluginParameter;
+        expB.targetChannelId = chId;
+        expB.targetSlotId = hpfSlotId;
+        expB.targetParamIndex = 1;
+        engine.setExpressionPedalConfig(1, expB);
+        expect(liveHpf != nullptr && liveHpf->isAlwaysOnUtility(),
+               "Mapping PluginParameter expression keeps node Always-On");
+
+        // Map Pedal 1 -> Control Output Volume: automatically transitions to Pedal-Controlled & starts OFF!
+        auto p1 = engine.getFcbPedalsSnapshot()[0];
+        p1.action = PedalActionType::ToggleFxSlot;
+        p1.releaseCutoffMode = CutoffMode::HardCutoffFlush;
+        p1.targetChannelId = chId;
+        p1.targetSlotId = hpfSlotId;
+        engine.setFcbPedalConfig(0, p1);
+        expect(liveHpf != nullptr && !liveHpf->isAlwaysOnUtility() && !liveHpf->isEnabled()
+               && liveHpf->getCutoffMode() == CutoffMode::HardCutoffFlush,
+               "Mapping Control Output Volume button derives Pedal-Controlled role and Output Volume off mode");
+
+        // Unassign Pedal 1 -> automatically returns to Always-On!
+        p1.action = PedalActionType::Unassigned;
+        p1.targetSlotId.clear();
+        engine.setFcbPedalConfig(0, p1);
+        expect(liveHpf != nullptr && liveHpf->isAlwaysOnUtility(),
+               "Unassigning volume pedal automatically returns node to Always-On");
+    }
+
+    // 1d. Legacy kNodeInputHpf connection migration on load
+    {
+        RigSet legacy = RigSet::createEmptyDefault("LegacyHpfMigration");
+        auto& ch = legacy.channels.front();
+        ch.patchConnections = {
+            { kNodeDryIn, kNodeInputHpf },
+            { kNodeInputHpf, "slot_a" },
+            { kNodeInputHpf, "slot_b" },
+            { "slot_a", "slot_b" },
+            { "slot_b", kNodeWetOut }
+        };
+        const auto v = RigSerializer::toVar(legacy);
+        RigSet migrated;
+        expect(RigSerializer::fromVar(v, migrated), "Legacy kNodeInputHpf RigSet parses cleanly");
+        const auto& mch = migrated.channels.front();
+        bool anyLegacyLeft = false;
+        for (const auto& c : mch.patchConnections)
+            if (c.fromNodeId == kNodeInputHpf || c.toNodeId == kNodeInputHpf)
+                anyLegacyLeft = true;
+        expect(!anyLegacyLeft
+               && mch.hasConnection(kNodeDryIn, "slot_a")
+               && mch.hasConnection(kNodeDryIn, "slot_b")
+               && mch.hasConnection("slot_a", "slot_b")
+               && mch.hasConnection("slot_b", kNodeWetOut),
+               "Legacy kNodeInputHpf connections migrate cleanly onto direct DRY IN cables");
+    }
+
     // 2. Test full Modular Patch Graph:
     //    DRY IN -> HPF(off) -> EQ (Always-On Utility, 2.0x)
     //    EQ -> Delay1 (0.5x), EQ -> Delay2 (0.25x), Delay1 -> Delay2 (series delays!)
@@ -413,80 +528,46 @@ void testInputGatingTailsVsHardCutoffFlush()
     slot.prepareToPlay(48000.0, 128, &clock);
 
     // Feed impulse block while ON
-    juce::AudioBuffer<float> bus(2, 128);
-    bus.clear();
-    bus.setSample(0, 0, 1.0f);
-    bus.setSample(1, 0, 1.0f);
-    slot.processAdditive(bus, 128);
+    juce::AudioBuffer<float> inBuf(2, 128), outBuf(2, 128);
+    inBuf.clear();
+    inBuf.setSample(0, 0, 1.0f);
+    inBuf.setSample(1, 0, 1.0f);
+    slot.processGraph(inBuf, outBuf, 128);
 
     // Turn OFF in default InputGateTails mode and feed silent blocks -> echoes MUST ring out!
     slot.setEnabled(false, CutoffMode::InputGateTails);
-    bus.clear();
-    slot.processAdditive(bus, 128);
-    const float tailMag = bus.getMagnitude(0, 128);
+    inBuf.clear();
+    slot.processGraph(inBuf, outBuf, 128);
+    const float tailMag = outBuf.getMagnitude(0, 128);
     expect(tailMag > 0.5f, "InputGateTails mode preserves delay/reverb tail after switch release (mag=" + std::to_string(tailMag) + ")");
 
     // Now test HardCutoffFlush: trigger ON, feed impulse, turn OFF with HardCutoffFlush, wait past 4ms fade + flush
     slot.setEnabled(true);
     for (int b = 0; b < 4; ++b)
     {
-        bus.clear();
-        if (b == 3) { bus.setSample(0, 0, 1.0f); bus.setSample(1, 0, 1.0f); }
-        slot.processAdditive(bus, 128);
+        inBuf.clear();
+        if (b == 3) { inBuf.setSample(0, 0, 1.0f); inBuf.setSample(1, 0, 1.0f); }
+        slot.processGraph(inBuf, outBuf, 128);
     }
 
     slot.setEnabled(false, CutoffMode::HardCutoffFlush);
     for (int b = 0; b < 8; ++b)
     {
-        bus.clear();
-        slot.processAdditive(bus, 128);
+        inBuf.clear();
+        slot.processGraph(inBuf, outBuf, 128);
     }
-    expect(bus.getMagnitude(0, 128) < 1e-6f, "HardCutoffFlush mutes output cleanly after fade");
+    expect(outBuf.getMagnitude(0, 128) < 1e-6f, "HardCutoffFlush mutes output cleanly after fade");
 
     // Re-enable with SILENT input -> MUST have ZERO old tails from before!
     slot.setEnabled(true);
     float maxLeak = 0.0f;
     for (int b = 0; b < 4; ++b)
     {
-        bus.clear();
-        slot.processAdditive(bus, 128);
-        maxLeak = std::max(maxLeak, bus.getMagnitude(0, 128));
+        inBuf.clear();
+        slot.processGraph(inBuf, outBuf, 128);
+        maxLeak = std::max(maxLeak, outBuf.getMagnitude(0, 128));
     }
     expect(maxLeak < 1e-6f, "HardCutoffFlush starts 100% fresh on re-press with zero old tail leakage");
-}
-
-void testSubtractSlotDryWithLatency()
-{
-    TempoClock clock;
-    clock.prepare(48000.0);
-
-    FxSlotConfig cfg;
-    cfg.id = "lat";
-    cfg.startEnabled = true;
-    cfg.wetMode = WetExtractionMode::SubtractSlotDry;
-
-    FxSlotNode slot(cfg, std::make_unique<MockDryPlusWetWithLatency>(17));
-    slot.prepareToPlay(48000.0, 128, &clock);
-
-    juce::AudioBuffer<float> bus(2, 128);
-    for (int i = 0; i < 128; ++i)
-    {
-        const float val = std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f * static_cast<float>(i) / 48000.0f);
-        bus.setSample(0, i, val);
-        bus.setSample(1, i, val);
-    }
-
-    // Run block 1 to fill latency line, then check block 2
-    slot.processAdditive(bus, 128);
-
-    // Block 2: constant 1.0 input -> after 17 samples, slot should add exact 0.30 (1.30 - 1.00 = 0.30) onto bus (1.0 -> 1.30)
-    for (int i = 0; i < 128; ++i)
-    {
-        bus.setSample(0, i, 1.0f);
-        bus.setSample(1, i, 1.0f);
-    }
-    slot.processAdditive(bus, 128);
-    expect(std::abs(bus.getSample(0, 100) - 1.30f) < 1e-4f, "SubtractSlotDry with 17-sample PDC extracts exact wet component");
 }
 
 void testTapTempoAndSubdivisions()
@@ -1034,23 +1115,7 @@ void testLogarithmicGainScalingAndSendExpression()
            "Expression Send recovers cleanly after Hard Cut and preserves tails on pull-back (echo=" +
            std::to_string(outBuf.getSample(0, 0)) + ")");
 
-    // 3. SubtractSlotDry PDC with fractional Send Gain (0.5x) still nulls dry completely
-    FxSlotConfig pdcCfg;
-    pdcCfg.id = "pdc_send";
-    pdcCfg.startEnabled = false;
-    pdcCfg.wetMode = WetExtractionMode::SubtractSlotDry;
-    FxSlotNode pdcSlot(pdcCfg, std::make_unique<MockDryPlusWetWithLatency>(17));
-    pdcSlot.prepareToPlay(48000.0, 128, &clock);
-    pdcSlot.setSendGain(0.5f, CutoffMode::InputGateTails);
-
-    for (int i = 0; i < 128; ++i) { inBuf.setSample(0, i, 1.0f); inBuf.setSample(1, i, 1.0f); }
-    for (int b = 0; b < 5; ++b)
-        pdcSlot.processGraph(inBuf, outBuf, 128);
-    expect(std::abs(outBuf.getSample(0, 100) - 0.15f) < 1e-4f,
-           "SubtractSlotDry with 0.5x Send Gain extracts exact 0.15 pure wet with zero dry bleed (got=" +
-           std::to_string(outBuf.getSample(0, 100)) + ")");
-
-    // 4. End-to-end AudioEngine + MidiRouter: Exp B (SlotSendGain) & Button sharing the same FX slot
+    // 3. End-to-end AudioEngine + MidiRouter: Exp B (SlotSendGain) & Button sharing the same FX slot
     AudioEngine engine;
     RigSet rig = RigSet::createEmptyDefault("ExpSendRig");
     FxSlotConfig pitchCfg;
@@ -1368,7 +1433,6 @@ void testAllCutFadeOutAndExpressionSync()
         cfg.id = "cut_fade_slot";
         cfg.startEnabled = true;
         cfg.cutoffMode = CutoffMode::InputGateTails;
-        cfg.wetMode = WetExtractionMode::Plugin100PercentWet;
 
         FxSlotNode slot(cfg, std::make_unique<MockWetGainProcessor>(1.0f));
         slot.prepareToPlay(48000.0, 64, &clock);
@@ -1509,7 +1573,6 @@ void testAllCutFadeOutAndExpressionSync()
             FxSlotConfig mockSlotCfg;
             mockSlotCfg.id = "unity_slot";
             mockSlotCfg.startEnabled = true;
-            mockSlotCfg.wetMode = WetExtractionMode::Plugin100PercentWet;
             stripCfg.fxChain.push_back(mockSlotCfg);
             stripCfg.patchConnections.push_back({ kNodeDryIn, kNodeInputHpf });
             stripCfg.patchConnections.push_back({ kNodeInputHpf, mockSlotCfg.id });
@@ -1576,6 +1639,105 @@ void testAllCutFadeOutAndExpressionSync()
         engine.setExpressionPedalValue(0, 0.0f);
         expect(!engine.isExpressionPedalOutOfSync(0) && engine.getExpressionPedalValue(0) < 1e-6f,
                "Bringing out-of-sync expression pedal to heel (0) syncs cleanly at 0");
+    }
+}
+
+void testChannelRemovalAndMultiChannelTuner()
+{
+    // 1. Removing an input channel must clear orphaned pedal & expression references cleanly
+    {
+        AudioEngine engine;
+        RigSet rig = RigSet::createEmptyDefault("ChannelCleanupTest");
+        const juce::String ch1Id = rig.channels[0].id;
+        expect(engine.loadRigSet(rig), "Loaded initial single-channel rig for channel removal test");
+
+        const juce::String ch2Id = engine.addInputChannel("Flugelhorn");
+        const auto builtIns = AudioEngine::getBuiltInPluginDescriptions();
+        const juce::String ch2SlotId = engine.addPluginSlot(ch2Id, builtIns.front(), false);
+        expect(ch2Id.isNotEmpty() && ch2SlotId.isNotEmpty(), "Added second channel + FX slot for removal test");
+
+        // Map Pedal 1 and Exp B to ch2, while Pedal 5 stays TapTempo
+        auto p0 = engine.getFcbPedalsSnapshot()[0];
+        p0.action = PedalActionType::ToggleFxSlot;
+        p0.targetChannelId = ch2Id;
+        p0.targetSlotId = ch2SlotId;
+        engine.setFcbPedalConfig(0, p0);
+
+        auto e1 = engine.getExpressionPedalsSnapshot()[1];
+        e1.targetType = ExpressionTargetType::SlotWetGain;
+        e1.targetChannelId = ch2Id;
+        e1.targetSlotId = ch2SlotId;
+        e1.targetParamIndex = 3;
+        e1.targetParamName = "SomeParam";
+        engine.setExpressionPedalConfig(1, e1);
+
+        expect(engine.removeInputChannel(ch2Id), "Removed second input channel cleanly");
+        expect(engine.getActiveRigSetConfig().channels.size() == 1 &&
+               engine.getActiveRigSetConfig().channels[0].id == ch1Id,
+               "Remaining channel matches original channel 1");
+
+        const auto p0After = engine.getFcbPedalsSnapshot()[0];
+        const auto p4After = engine.getFcbPedalsSnapshot()[4];
+        const auto e1After = engine.getExpressionPedalsSnapshot()[1];
+        expect(p0After.action == PedalActionType::Unassigned &&
+               p0After.targetChannelId.isEmpty() && p0After.targetSlotId.isEmpty(),
+               "Removing channel clears orphaned FCB pedal action/channel/slot references");
+        expect(p4After.action == PedalActionType::TapTempo,
+               "Removing channel preserves unrelated global Tap Tempo pedal");
+        expect(e1After.targetType == ExpressionTargetType::Unassigned &&
+               e1After.targetChannelId.isEmpty() && e1After.targetSlotId.isEmpty() &&
+               e1After.targetParamIndex == -1,
+               "Removing channel clears orphaned expression pedal references");
+    }
+
+    // 2. Multi-channel feedTuner = true must sum into one push per block (never corrupting Tuner FIFO pitch!)
+    {
+        AudioEngine engine;
+        RigSet rig = RigSet::createEmptyDefault("MultiTunerTest");
+        rig.channels[0].inputChannelLeft = 0;
+        rig.channels[0].inputChannelRight = -1;
+        rig.channels[0].feedTuner = true;
+
+        InputChannelConfig ch2;
+        ch2.id = juce::Uuid().toString();
+        ch2.name = "Mic 2";
+        ch2.inputChannelLeft = 1;
+        ch2.inputChannelRight = -1;
+        ch2.outputChannelLeft = 0;
+        ch2.outputChannelRight = 1;
+        ch2.feedTuner = true; // BOTH channels feed tuner!
+        rig.channels.push_back(ch2);
+
+        expect(engine.loadRigSet(rig), "Loaded 2-channel rig with both channels feeding Stage Tuner");
+        engine.getTunerEngine().prepare(48000.0);
+        engine.getTunerEngine().setTransposition(TunerTransposition::ConcertC);
+
+        // Feed 4096 samples (64 blocks of 64 samples): ch 0 = 440.0 Hz A4, ch 1 = silence.
+        // Under the old bug, pushing twice per block would interleave 64 samples of sine + 64 samples of silence,
+        // completely scrambling YIN pitch detection!
+        juce::AudioBuffer<float> inBuf(2, 64), outBuf(2, 64);
+        const float* inPtrs[2] = { inBuf.getReadPointer(0), inBuf.getReadPointer(1) };
+        float* outPtrs[2] = { outBuf.getWritePointer(0), outBuf.getWritePointer(1) };
+        juce::AudioIODeviceCallbackContext ctx {};
+
+        int sampleCounter = 0;
+        for (int b = 0; b < 64; ++b)
+        {
+            inBuf.clear();
+            for (int i = 0; i < 64; ++i, ++sampleCounter)
+            {
+                const float s = 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f
+                                                * static_cast<float>(sampleCounter) / 48000.0f);
+                inBuf.setSample(0, i, s);
+            }
+            engine.audioDeviceIOCallbackWithContext(inPtrs, 2, outPtrs, 2, 64, ctx);
+        }
+
+        engine.getTunerEngine().processPendingAudio();
+        const auto reading = engine.getTunerEngine().getLatestReading();
+        expect(reading.hasPitch && std::abs(reading.frequencyHz - 440.0f) < 1.5f && reading.noteName == "A",
+               "Multi-channel feedTuner sums cleanly once per block without corrupting YIN pitch (freq=" +
+               std::to_string(reading.frequencyHz) + " Hz, note=" + reading.noteName.toStdString() + ")");
     }
 }
 
@@ -1799,8 +1961,8 @@ void testRealInstalledAuAndVst3Plugins()
         {
             engine.removePatchConnection(chId, slot0, slot1);
             engine.addPatchConnection(chId, slot0, slot1);
-            engine.removePatchConnection(chId, kNodeInputHpf, slot1);
-            engine.addPatchConnection(chId, kNodeInputHpf, slot1);
+            engine.removePatchConnection(chId, kNodeDryIn, slot1);
+            engine.addPatchConnection(chId, kNodeDryIn, slot1);
         }
 
         stopAudio.store(true, std::memory_order_relaxed);
@@ -1822,7 +1984,6 @@ int main()
     testPolarityFlipDryRemovalAndSeriesStacking();
     testAlwaysOnHighPassFilterAndModularGraph();
     testInputGatingTailsVsHardCutoffFlush();
-    testSubtractSlotDryWithLatency();
     testTapTempoAndSubdivisions();
     testTrumpetTunerAndTransposition();
     testSerializerRoundTrip();
@@ -1830,6 +1991,7 @@ int main()
     testLogarithmicGainScalingAndSendExpression();
     testAllCutFadeOutAndExpressionSync();
     testPolyPitchShifterDsp();
+    testChannelRemovalAndMultiChannelTuner();
     testRealInstalledAuAndVst3Plugins();
 
     std::cout << "\nSummary: " << (failures == 0 ? "ALL TESTS PASSED!" : (std::to_string(failures) + " FAILED")) << "\n";

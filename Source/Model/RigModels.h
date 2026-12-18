@@ -27,15 +27,24 @@ struct PatchConnection
 
 enum class CutoffMode
 {
-    InputGateTails = 0,  // FX Send (Input / Tails): cuts audio entering the plugin so reverb/delay tails ring out
-    HardCutoffFlush = 1  // FX Gate (Wet Output): gates output quickly (optionally resets/flushes tails when closed)
+    InputGateTails = 0,  // Control Input Volume: cuts audio entering the plugin so reverb/delay tails ring out
+    HardCutoffFlush = 1  // Control Output Volume: gates output quickly (optionally resets/flushes tails when closed)
 };
 
-enum class WetExtractionMode
+inline juce::String sanitizeLegalFileName(const juce::String& name, const juce::String& fallback)
 {
-    Plugin100PercentWet = 0, // Plugin outputs wet-only (e.g. Pro-R Mix=100%, Timeless 3 Dry=0%)
-    SubtractSlotDry = 1      // Plugin passes unity dry+wet; subtract latency-compensated slot input
-};
+    auto safe = juce::File::createLegalFileName(name.trim());
+    return safe.isEmpty() ? fallback : safe;
+}
+
+inline bool isPreFxUtilityPluginName(const juce::String& pluginName)
+{
+    const auto ln = pluginName.toLowerCase();
+    return ln.contains("pro-q") || ln.contains(" eq") || ln.endsWith("eq")
+        || ln.contains("equalizer") || ln.contains("high-pass") || ln.contains("highpass")
+        || ln.contains("hpf") || ln.contains("pro-c") || ln.contains("pro-g")
+        || ln.contains("pro-mb") || ln.contains("soothe");
+}
 
 enum class DelaySyncMode
 {
@@ -129,10 +138,9 @@ struct FxSlotConfig
     juce::PluginDescription pluginDesc;
     juce::String pluginStateBase64;
     bool startEnabled = false;
-    bool alwaysOnUtility = false; // True for always-on pre-FX processors like Input EQ (not controlled by pedal)
+    bool alwaysOnUtility = false; // Automatically derived from whether any pedal/expression controls input or output volume
     CutoffMode cutoffMode = CutoffMode::InputGateTails;
-    bool resetTailsOnGateClose = true; // Used when cutoffMode == HardCutoffFlush (FX Gate)
-    WetExtractionMode wetMode = WetExtractionMode::Plugin100PercentWet;
+    bool resetTailsOnGateClose = true; // Used when cutoffMode == HardCutoffFlush (Control Output Volume)
     float wetGain = 1.0f;
     DelaySyncConfig delaySync;
 
@@ -153,18 +161,33 @@ struct InputChannelConfig
     float wetMasterGain = 1.0f;
     bool feedTuner = true;
 
-    // Always-on input High-Pass Filter (not controlled by a pedal; cleans mic rumble before FX!)
+    // Default inline Input High-Pass Filter (post-tuner, pre-FX; no separate graph node required)
     bool hpfEnabled = true;
     float hpfCutoffHz = 100.0f; // 20 Hz .. 400 Hz
     int hpfSlopeDb = 24;        // 12 or 24 dB/oct Butterworth
 
     // Built-in node positions for the visual Patch Graph Editor
-    float dryInX = 24.0f,  dryInY = 135.0f;
-    float hpfX   = 186.0f, hpfY   = 135.0f;
-    float wetOutX = 740.0f, wetOutY = 135.0f;
+    float dryInX = 24.0f,  dryInY = 96.0f;
+    float wetOutX = 620.0f, wetOutY = 96.0f;
 
     std::vector<FxSlotConfig> fxChain;
     std::vector<PatchConnection> patchConnections;
+
+    FxSlotConfig* findSlot(const juce::String& slotId) noexcept
+    {
+        for (auto& s : fxChain)
+            if (s.id == slotId)
+                return &s;
+        return nullptr;
+    }
+
+    const FxSlotConfig* findSlot(const juce::String& slotId) const noexcept
+    {
+        for (const auto& s : fxChain)
+            if (s.id == slotId)
+                return &s;
+        return nullptr;
+    }
 
     bool hasConnection(const juce::String& fromId, const juce::String& toId) const
     {
@@ -200,55 +223,112 @@ struct InputChannelConfig
         return false;
     }
 
+    // Migrates legacy sets that wired through the old mandatory kNodeInputHpf node so
+    // they wire cleanly through DRY IN (which now runs the default inline Input HPF).
+    void migrateLegacyInputHpfConnections()
+    {
+        bool hasLegacy = false;
+        for (const auto& c : patchConnections)
+        {
+            if (c.fromNodeId == kNodeInputHpf || c.toNodeId == kNodeInputHpf)
+            {
+                hasLegacy = true;
+                break;
+            }
+        }
+        if (!hasLegacy)
+            return;
+
+        std::vector<juce::String> incomingSources;
+        std::vector<juce::String> outgoingTargets;
+        std::vector<PatchConnection> remaining;
+
+        for (const auto& c : patchConnections)
+        {
+            if (c.toNodeId == kNodeInputHpf)
+            {
+                if (c.fromNodeId != kNodeInputHpf
+                    && std::find(incomingSources.begin(), incomingSources.end(), c.fromNodeId) == incomingSources.end())
+                    incomingSources.push_back(c.fromNodeId);
+            }
+            else if (c.fromNodeId == kNodeInputHpf)
+            {
+                if (c.toNodeId != kNodeInputHpf
+                    && std::find(outgoingTargets.begin(), outgoingTargets.end(), c.toNodeId) == outgoingTargets.end())
+                    outgoingTargets.push_back(c.toNodeId);
+            }
+            else
+            {
+                remaining.push_back(c);
+            }
+        }
+
+        if (incomingSources.empty())
+            incomingSources.push_back(kNodeDryIn);
+
+        patchConnections = std::move(remaining);
+
+        for (const auto& src : incomingSources)
+        {
+            for (const auto& dst : outgoingTargets)
+            {
+                if (src != dst && !hasConnection(src, dst) && !wouldCreateCycle(src, dst))
+                    patchConnections.push_back({ src, dst });
+            }
+        }
+    }
+
+    // Builds clean default series-capable wet-only connections for a list of (slotId, isAlwaysOnUtility) pairs
+    static std::vector<PatchConnection> buildDefaultPatchConnections(const std::vector<std::pair<juce::String, bool>>& orderedSlots)
+    {
+        std::vector<PatchConnection> conns;
+        juce::String feedSource = kNodeDryIn;
+        std::vector<juce::String> upstreamWetSlots;
+
+        for (const auto& [slotId, isUtility] : orderedSlots)
+        {
+            if (isUtility)
+            {
+                conns.push_back({ feedSource, slotId });
+                feedSource = slotId;
+            }
+            else
+            {
+                conns.push_back({ feedSource, slotId });
+                for (const auto& prevWet : upstreamWetSlots)
+                    conns.push_back({ prevWet, slotId });
+                conns.push_back({ slotId, kNodeWetOut });
+                upstreamWetSlots.push_back(slotId);
+            }
+        }
+        return conns;
+    }
+
     // Populates default clean series-capable wet-only connections if patchConnections is empty
     void ensureDefaultPatchConnections()
     {
         if (!patchConnections.empty())
             return;
 
-        patchConnections.push_back({ kNodeDryIn, kNodeInputHpf });
-
-        juce::String feedSource = kNodeInputHpf;
-        std::vector<juce::String> upstreamWetSlots;
-
-        for (size_t i = 0; i < fxChain.size(); ++i)
-        {
-            const auto& slot = fxChain[i];
-            if (slot.alwaysOnUtility)
-            {
-                patchConnections.push_back({ feedSource, slot.id });
-                feedSource = slot.id;
-            }
-            else
-            {
-                patchConnections.push_back({ feedSource, slot.id });
-                for (const auto& prevWet : upstreamWetSlots)
-                    patchConnections.push_back({ prevWet, slot.id });
-                patchConnections.push_back({ slot.id, kNodeWetOut });
-                upstreamWetSlots.push_back(slot.id);
-            }
-        }
+        std::vector<std::pair<juce::String, bool>> ordered;
+        ordered.reserve(fxChain.size());
+        for (const auto& slot : fxChain)
+            ordered.emplace_back(slot.id, slot.alwaysOnUtility);
+        patchConnections = buildDefaultPatchConnections(ordered);
     }
 
     void autoLayoutNodes()
     {
-        dryInX = 22.0f;  dryInY = 140.0f;
-        hpfX   = 182.0f; hpfY   = 140.0f;
+        dryInX = 22.0f;  dryInY = 96.0f;
 
         // Simple topological column depth for clean left-to-right stage readability
-        std::vector<juce::String> allSlotIds;
-        for (const auto& s : fxChain)
-            allSlotIds.push_back(s.id);
-
         auto computeDepth = [&](const juce::String& targetId) -> int
         {
-            int maxDepth = 1;
             std::function<int(const juce::String&, int)> dfs = [&](const juce::String& nodeId, int guard) -> int
             {
                 if (guard > 16) return 1;
-                if (nodeId == kNodeDryIn) return 0;
-                if (nodeId == kNodeInputHpf) return 1;
-                int best = 2;
+                if (nodeId == kNodeDryIn || nodeId == kNodeInputHpf) return 0;
+                int best = 1;
                 for (const auto& c : patchConnections)
                 {
                     if (c.toNodeId == nodeId)
@@ -256,12 +336,11 @@ struct InputChannelConfig
                 }
                 return best;
             };
-            maxDepth = dfs(targetId, 0);
-            return maxDepth;
+            return dfs(targetId, 0);
         };
 
         std::map<int, std::vector<size_t>> cols;
-        int maxCol = 2;
+        int maxCol = 1;
         for (size_t i = 0; i < fxChain.size(); ++i)
         {
             int col = computeDepth(fxChain[i].id);
@@ -270,12 +349,12 @@ struct InputChannelConfig
         }
 
         const float colStep = 188.0f;
-        const float rowStep = 108.0f;
+        const float rowStep = 102.0f;
         for (const auto& [col, indices] : cols)
         {
-            const float x = 182.0f + static_cast<float>(col - 1) * colStep;
+            const float x = 22.0f + static_cast<float>(col) * colStep;
             const float totalH = static_cast<float>(indices.size() - 1) * rowStep;
-            const float startY = std::max(28.0f, 140.0f - totalH * 0.5f);
+            const float startY = std::max(24.0f, 96.0f - totalH * 0.5f);
             for (size_t r = 0; r < indices.size(); ++r)
             {
                 fxChain[indices[r]].nodeX = x;
@@ -283,8 +362,8 @@ struct InputChannelConfig
             }
         }
 
-        wetOutX = 182.0f + static_cast<float>(std::max(2, maxCol)) * colStep;
-        wetOutY = 140.0f;
+        wetOutX = 22.0f + static_cast<float>(fxChain.empty() ? 1 : (maxCol + 1)) * colStep;
+        wetOutY = 96.0f;
     }
 };
 
@@ -597,6 +676,22 @@ struct RigSet
     std::vector<InputChannelConfig> channels;
     std::array<FcbPedalConfig, 10> fcbPedals;
     std::array<ExpressionPedalConfig, 2> expressionPedals;
+
+    InputChannelConfig* findChannel(const juce::String& channelId) noexcept
+    {
+        for (auto& c : channels)
+            if (c.id == channelId)
+                return &c;
+        return nullptr;
+    }
+
+    const InputChannelConfig* findChannel(const juce::String& channelId) const noexcept
+    {
+        for (const auto& c : channels)
+            if (c.id == channelId)
+                return &c;
+        return nullptr;
+    }
 
     static RigSet createEmptyDefault(const juce::String& setName = "New Gig Set")
     {

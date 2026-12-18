@@ -1,5 +1,7 @@
 #include "UI/PatchGraphComponent.h"
+#include "Audio/HighPassFilterProcessor.h"
 #include "Audio/PolyPitchShifterProcessor.h"
+#include "UI/UiHelpers.h"
 #include <algorithm>
 #include <cmath>
 
@@ -39,16 +41,15 @@ void PatchGraphComponent::updateCanvasSizeToFitNodes()
     if (ch == nullptr)
         return;
 
-    float maxX = 920.0f;
-    float maxY = 320.0f;
+    float maxX = 820.0f;
+    float maxY = 250.0f;
     auto grow = [&](float x, float y)
     {
         maxX = std::max(maxX, x + kNodeW + 60.0f);
-        maxY = std::max(maxY, y + kNodeH + 60.0f);
+        maxY = std::max(maxY, y + kNodeH + 54.0f);
     };
 
     grow(ch->dryInX, ch->dryInY);
-    grow(ch->hpfX, ch->hpfY);
     grow(ch->wetOutX, ch->wetOutY);
     for (const auto& s : ch->fxChain)
         grow(s.nodeX, s.nodeY);
@@ -67,14 +68,17 @@ std::vector<PatchGraphComponent::VisualNode> PatchGraphComponent::buildVisualNod
     const auto pedals = audioEngine.getFcbPedalsSnapshot();
     const auto exps = audioEngine.getExpressionPedalsSnapshot();
 
-    // 1. DRY IN node
+    // 1. DRY IN node (includes built-in Default Input High-Pass Filter right at its output!)
     {
         VisualNode n;
         n.id = kNodeDryIn;
         n.title = "DRY INPUT";
-        n.subtitle = "Ch " + juce::String(ch->inputChannelLeft + 1) +
-                     (ch->inputChannelRight >= 0 ? ("-" + juce::String(ch->inputChannelRight + 1)) : " (Mono)");
-        n.badgeText = "LIVE IN";
+        const juce::String chStr = "Ch " + juce::String(ch->inputChannelLeft + 1)
+            + (ch->inputChannelRight >= 0 ? ("-" + juce::String(ch->inputChannelRight + 1)) : "");
+        n.subtitle = ch->hpfEnabled
+            ? (chStr + " | HPF " + juce::String(std::round(ch->hpfCutoffHz), 0) + " Hz")
+            : (chStr + " | HPF Off");
+        n.badgeText = ch->hpfEnabled ? "HPF ON" : "LIVE IN";
         n.accent = theme::accentGreen;
         n.bounds = { ch->dryInX, ch->dryInY, kNodeW, kNodeH };
         n.hasInputPort = false;
@@ -85,26 +89,7 @@ std::vector<PatchGraphComponent::VisualNode> PatchGraphComponent::buildVisualNod
         list.push_back(std::move(n));
     }
 
-    // 2. Built-in Always-On High-Pass Filter node
-    {
-        VisualNode n;
-        n.id = kNodeInputHpf;
-        n.title = "HIGH-PASS";
-        n.subtitle = ch->hpfEnabled
-            ? (juce::String(std::round(ch->hpfCutoffHz), 0) + " Hz | " + juce::String(ch->hpfSlopeDb) + " dB/oct")
-            : "BYPASSED";
-        n.badgeText = ch->hpfEnabled ? "ALWAYS ON" : "OFF";
-        n.accent = theme::accentAmber;
-        n.bounds = { ch->hpfX, ch->hpfY, kNodeW, kNodeH };
-        n.hasInputPort = true;
-        n.hasOutputPort = true;
-        n.isActive = ch->hpfEnabled;
-        n.isUtility = true;
-        n.meterLevel = liveCh ? liveCh->getHpfOutputPeak() : 0.0f;
-        list.push_back(std::move(n));
-    }
-
-    // 3. AU / VST3 FX & Always-On Utility nodes
+    // 2. Built-in / AU / VST3 FX & Always-On Utility nodes
     for (const auto& s : ch->fxChain)
     {
         VisualNode n;
@@ -116,87 +101,56 @@ std::vector<PatchGraphComponent::VisualNode> PatchGraphComponent::buildVisualNod
         n.isUtility = s.alwaysOnUtility;
 
         auto liveSlot = liveCh ? liveCh->findSlotById(s.id) : nullptr;
+        auto* hpfProc = liveSlot ? dynamic_cast<HighPassFilterProcessor*>(liveSlot->getProcessor()) : nullptr;
         n.isActive = liveSlot ? liveSlot->isEnabled() : s.alwaysOnUtility;
+        if (hpfProc != nullptr && s.alwaysOnUtility)
+            n.isActive = hpfProc->isFilterActive();
         n.isTailRinging = liveSlot ? liveSlot->isTailAudiblyRinging() : false;
         n.meterLevel = liveSlot ? liveSlot->getWetOutputPeak() : 0.0f;
 
-        if (s.alwaysOnUtility)
+        // Collect assigned FCB1010 pedal & expression tags + accent color via shared helper
+        const auto vis = ui::resolveSlotVisualAssignment(s, liveSlot, pedals, exps);
+        n.accent = vis.accent;
+        if (!vis.assignedPedals.isEmpty())
+            n.badgeText = vis.assignedPedals.joinIntoString(" / ");
+        else if (s.alwaysOnUtility)
+            n.badgeText = (hpfProc != nullptr && !hpfProc->isFilterActive()) ? "BYPASSED" : "ALWAYS ON";
+        else
+            n.badgeText = s.pluginDesc.pluginFormatName.toUpperCase();
+
+        const float liveSend = liveSlot ? liveSlot->getSendGain() : 0.0f;
+        auto* pitchProc = liveSlot ? dynamic_cast<PolyPitchShifterProcessor*>(liveSlot->getProcessor()) : nullptr;
+        if (pitchProc != nullptr)
         {
-            n.accent = juce::Colour(0xFF14B8A6); // Teal for always-on utility/EQ
-            n.badgeText = "ALWAYS ON";
-            n.subtitle = "Utility | " + s.pluginDesc.pluginFormatName;
+            const auto pitchText = PolyPitchShifterProcessor::formatPitchSummary(pitchProc->getCurrentSemitones(), false);
+            if (!s.alwaysOnUtility && n.isActive && std::abs(liveSend - 1.0f) > 0.02f)
+                n.subtitle = PolyPitchShifterProcessor::formatPitchSummary(pitchProc->getCurrentSemitones(), true)
+                             + " | IN " + formatGainDb(liveSend, 1);
+            else
+                n.subtitle = pitchText;
+        }
+        else if (hpfProc != nullptr)
+        {
+            n.subtitle = HighPassFilterProcessor::formatSummary(hpfProc->isFilterActive(),
+                                                                hpfProc->getCutoffHz(),
+                                                                hpfProc->getSlopeDb());
+        }
+        else if (!s.alwaysOnUtility && n.isActive && std::abs(liveSend - 1.0f) > 0.02f)
+        {
+            n.subtitle = "IN " + formatGainDb(liveSend, 1);
+        }
+        else if (s.delaySync.mode == DelaySyncMode::HostBpmSync || s.delaySync.mode == DelaySyncMode::BeatFractionParam)
+        {
+            const double ms = computeDelayMs(audioEngine.getTempoClock().getBpm(), s.delaySync.fraction);
+            n.subtitle = beatFractionToString(s.delaySync.fraction) + " (" + juce::String(std::round(ms), 0) + "ms)";
+        }
+        else if (s.alwaysOnUtility)
+        {
+            n.subtitle = s.pluginDesc.pluginFormatName + " | Always On";
         }
         else
         {
-            // Collect assigned FCB1010 pedal & expression tags for instant stage clarity
-            juce::StringArray assignedPedals;
-            juce::Colour pedalCol = theme::accentViolet;
-            bool pickedColor = false;
-            for (const auto& p : pedals)
-            {
-                if (p.action == PedalActionType::ToggleFxSlot && p.targetSlotId == s.id)
-                {
-                    assignedPedals.add("P" + juce::String(p.pedalNumber));
-                    if (!pickedColor)
-                    {
-                        pedalCol = juce::Colour(p.accentColorArgb);
-                        pickedColor = true;
-                    }
-                }
-            }
-            for (const auto& e : exps)
-            {
-                if ((e.targetType == ExpressionTargetType::SlotSendGain
-                     || e.targetType == ExpressionTargetType::SlotWetGain
-                     || e.targetType == ExpressionTargetType::PluginParameter)
-                    && e.targetSlotId == s.id)
-                {
-                    assignedPedals.add(e.index == 0 ? "EXP A" : "EXP B");
-                    if (!pickedColor)
-                    {
-                        pedalCol = juce::Colour(e.accentColorArgb);
-                        pickedColor = true;
-                    }
-                }
-            }
-
-            if (!pickedColor)
-            {
-                const auto ln = n.title.toLowerCase();
-                if (ln.contains("timeless") || ln.contains("delay") || ln.contains("echo"))
-                    pedalCol = theme::accentCyan;
-                else if (ln.contains("pitch") || ln.contains("oct"))
-                    pedalCol = juce::Colour(0xFFFB7185);
-            }
-
-            n.accent = pedalCol;
-            n.badgeText = assignedPedals.isEmpty() ? s.pluginDesc.pluginFormatName.toUpperCase()
-                                                   : assignedPedals.joinIntoString(" / ");
-
-            const float liveSend = liveSlot ? liveSlot->getSendGain() : 0.0f;
-            auto* pitchProc = liveSlot ? dynamic_cast<PolyPitchShifterProcessor*>(liveSlot->getProcessor()) : nullptr;
-            if (pitchProc != nullptr)
-            {
-                const auto pitchText = PolyPitchShifterProcessor::formatPitchSummary(pitchProc->getCurrentSemitones(), false);
-                if (n.isActive && std::abs(liveSend - 1.0f) > 0.02f)
-                    n.subtitle = PolyPitchShifterProcessor::formatPitchSummary(pitchProc->getCurrentSemitones(), true)
-                                 + " | SEND " + formatGainDb(liveSend, 1);
-                else
-                    n.subtitle = pitchText;
-            }
-            else if (n.isActive && std::abs(liveSend - 1.0f) > 0.02f)
-            {
-                n.subtitle = "SEND " + formatGainDb(liveSend, 1);
-            }
-            else if (s.delaySync.mode == DelaySyncMode::HostBpmSync || s.delaySync.mode == DelaySyncMode::BeatFractionParam)
-            {
-                const double ms = computeDelayMs(audioEngine.getTempoClock().getBpm(), s.delaySync.fraction);
-                n.subtitle = beatFractionToString(s.delaySync.fraction) + " (" + juce::String(std::round(ms), 0) + "ms)";
-            }
-            else
-            {
-                n.subtitle = n.isActive ? "ACTIVE" : (n.isTailRinging ? "TAILS..." : (s.pluginDesc.pluginFormatName + " | WET"));
-            }
+            n.subtitle = n.isActive ? "ACTIVE" : (n.isTailRinging ? "TAILS..." : (s.pluginDesc.pluginFormatName + " | WET"));
         }
 
         list.push_back(std::move(n));
@@ -459,16 +413,17 @@ void PatchGraphComponent::showNodeContextMenu(const VisualNode& node)
     const bool isBuiltin = (node.id == kNodeDryIn || node.id == kNodeInputHpf || node.id == kNodeWetOut);
     juce::PopupMenu menu;
 
-    if (node.id == kNodeInputHpf)
+    if (node.id == kNodeDryIn)
     {
-        menu.addItem(10, ch->hpfEnabled ? "Bypass High-Pass Filter" : "Enable High-Pass Filter");
+        menu.addItem(10, ch->hpfEnabled ? "Bypass Default Input High-Pass" : "Enable Default Input High-Pass");
+        menu.addSeparator();
+        menu.addItem(4, "Disconnect All Cables");
     }
     else if (!isBuiltin)
     {
-        menu.addItem(1, "Open Plugin UI");
+        menu.addItem(1, "Pop Out Plugin UI Window");
         if (!node.isUtility)
             menu.addItem(2, node.isActive ? "Turn OFF (Test)" : "Turn ON (Test)");
-        menu.addItem(3, node.isUtility ? "Convert to Pedal-Controlled Wet FX" : "Convert to Always-On Utility (EQ / Comp)");
         menu.addSeparator();
         menu.addItem(4, "Disconnect All Cables");
         menu.addItem(5, "Remove Plugin From Patch");
@@ -480,65 +435,53 @@ void PatchGraphComponent::showNodeContextMenu(const VisualNode& node)
 
     const juce::String chId = ch->id;
     const juce::String nodeId = node.id;
+    juce::Component::SafePointer<PatchGraphComponent> safeThis(this);
 
-    menu.showMenuAsync(juce::PopupMenu::Options(), [this, chId, nodeId](int choice)
+    menu.showMenuAsync(juce::PopupMenu::Options(), [safeThis, chId, nodeId](int choice)
     {
+        if (safeThis == nullptr)
+            return;
+
         if (choice == 1)
         {
-            if (auto live = audioEngine.findLiveSlot(chId, nodeId))
-                windowManager.openOrFocusEditor(live);
+            if (auto live = safeThis->audioEngine.findLiveSlot(chId, nodeId))
+                safeThis->windowManager.openOrFocusEditor(live);
         }
         else if (choice == 2)
         {
-            if (auto live = audioEngine.findLiveSlot(chId, nodeId))
+            if (auto live = safeThis->audioEngine.findLiveSlot(chId, nodeId))
                 live->setEnabled(!live->isEnabled());
-        }
-        else if (choice == 3)
-        {
-            for (auto& c : audioEngine.getMutableRigSetConfig().channels)
-            {
-                if (c.id != chId) continue;
-                for (auto& s : c.fxChain)
-                {
-                    if (s.id == nodeId)
-                    {
-                        s.alwaysOnUtility = !s.alwaysOnUtility;
-                        break;
-                    }
-                }
-            }
-            audioEngine.syncConfigParametersToRuntime();
-            if (onGraphMutated) onGraphMutated();
         }
         else if (choice == 4)
         {
             std::vector<PatchConnection> toRemove;
-            for (const auto& c : audioEngine.getActiveRigSetConfig().channels)
+            if (const auto* c = safeThis->audioEngine.getActiveRigSetConfig().findChannel(chId))
             {
-                if (c.id != chId) continue;
-                for (const auto& conn : c.patchConnections)
+                for (const auto& conn : c->patchConnections)
                     if (conn.fromNodeId == nodeId || conn.toNodeId == nodeId)
                         toRemove.push_back(conn);
             }
             for (const auto& conn : toRemove)
-                audioEngine.removePatchConnection(chId, conn.fromNodeId, conn.toNodeId);
-            if (onGraphMutated) onGraphMutated();
+                safeThis->audioEngine.removePatchConnection(chId, conn.fromNodeId, conn.toNodeId);
+            if (safeThis->onGraphMutated) safeThis->onGraphMutated();
         }
         else if (choice == 5)
         {
-            windowManager.closeEditorForSlot(nodeId);
-            audioEngine.removePluginSlot(chId, nodeId);
-            selectedNodeId = kNodeInputHpf;
-            if (onGraphMutated) onGraphMutated();
+            if (safeThis->onBeforeRemoveSlot)
+                safeThis->onBeforeRemoveSlot(nodeId);
+            safeThis->windowManager.closeEditorForSlot(nodeId);
+            safeThis->audioEngine.removePluginSlot(chId, nodeId);
+            safeThis->selectedNodeId = kNodeDryIn;
+            if (safeThis->onGraphMutated) safeThis->onGraphMutated();
         }
         else if (choice == 10)
         {
-            for (auto& c : audioEngine.getMutableRigSetConfig().channels)
-                if (c.id == chId) c.hpfEnabled = !c.hpfEnabled;
-            audioEngine.syncConfigParametersToRuntime();
-            if (onGraphMutated) onGraphMutated();
+            if (auto* c = safeThis->audioEngine.getMutableRigSetConfig().findChannel(chId))
+                c->hpfEnabled = !c->hpfEnabled;
+            safeThis->audioEngine.syncConfigParametersToRuntime();
+            if (safeThis->onGraphMutated) safeThis->onGraphMutated();
         }
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -717,7 +660,7 @@ void PatchGraphComponent::paint(juce::Graphics& g)
     // Subtle helper legend at bottom-left of canvas
     g.setColour(theme::textMuted.withAlpha(0.7f));
     g.setFont(theme::makeFont(10.5f, false));
-    g.drawText("Drag nodes to arrange  |  Drag port-to-port to connect  |  Click cable to disconnect  |  Double-click FX to open plugin UI",
+    g.drawText("Drag nodes to arrange  |  Drag port-to-port to connect  |  Click cable to disconnect  |  Double-click FX to pop out window",
                12, getHeight() - 22, getWidth() - 24, 18, juce::Justification::centredLeft, true);
 }
 

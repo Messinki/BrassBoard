@@ -1,9 +1,8 @@
 #pragma once
 
 #include "Model/RigModels.h"
+#include "Audio/ButterworthHighPass.h"
 #include "Audio/FxSlotNode.h"
-#include "Audio/TunerEngine.h"
-#include <juce_dsp/juce_dsp.h>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -12,9 +11,8 @@ namespace brassboard {
 
 /**
  * Multi-input ready audio channel strip executing a full Directed Acyclic Patch Graph:
- *   - Built-in DRY IN node (tapped to Stage Tuner at zero latency)
- *   - Built-in always-on zero-latency Butterworth High-Pass Filter node (12 or 24 dB/oct, 20-400 Hz)
- *   - Arbitrary user AU/VST3 nodes (Always-On Utilities like EQ, or Pedal-Controlled Wet FX)
+ *   - Built-in DRY IN node (tapped to Stage Tuner at zero latency, with inline Default Input HPF)
+ *   - Arbitrary user AU/VST3 & built-in nodes (Always-On Utilities like EQ/HPF, or Pedal-Controlled Wet FX)
  *   - Multi-wire summing & fan-out cables (Delays in series -> multiple Reverbs, Dry/EQ -> Octave, etc.)
  *   - Built-in WET OUT node (pure wet output to Focusrite Clarett, plus optional Audition Dry mix)
  */
@@ -32,16 +30,33 @@ public:
     // Recompiles integer-indexed topological execution plan (call off audio thread after graph edits)
     void rebuildGraphPlan();
 
-    // Real-time audio callback entry point (zero heap allocations, zero blocking locks)
+    // Real-time audio callback entry point (zero heap allocations, zero blocking locks).
+    // If this strip feeds the Stage Tuner and `tunerAccumBuf`/`tunerAccumHasData` are provided,
+    // it sums its mono raw input into `tunerAccumBuf` so AudioEngine pushes once per block.
     void processBlock(const float* const* inputChannelData, int numInputChannels,
                       float* const* outputChannelData, int numOutputChannels,
                       int numSamples,
                       bool globalAuditionDry,
-                      TunerEngine* tuner) noexcept;
+                      float* tunerAccumBuf = nullptr,
+                      bool* tunerAccumHasData = nullptr) noexcept;
 
     void addSlot(std::shared_ptr<FxSlotNode> slot);
     const std::vector<std::shared_ptr<FxSlotNode>>& getSlots() const noexcept { return slots; }
     std::shared_ptr<FxSlotNode> findSlotById(const juce::String& slotId) const;
+
+    // Lock-free hardware routing & tuner feed controls (safe from message thread while audio runs)
+    void setInputChannels(int left, int right) noexcept
+    {
+        inputChannelLeftAtomic.store(left, std::memory_order_relaxed);
+        inputChannelRightAtomic.store(right, std::memory_order_relaxed);
+    }
+    void setOutputChannels(int left, int right) noexcept
+    {
+        outputChannelLeftAtomic.store(left, std::memory_order_relaxed);
+        outputChannelRightAtomic.store(right, std::memory_order_relaxed);
+    }
+    void setFeedTuner(bool feed) noexcept { feedTunerAtomic.store(feed, std::memory_order_relaxed); }
+    bool getFeedTuner() const noexcept { return feedTunerAtomic.load(std::memory_order_relaxed); }
 
     void setRemoveDryPolarityFlip(bool shouldRemove) noexcept
     {
@@ -63,7 +78,7 @@ public:
         return wetMasterGainAtomic.load(std::memory_order_relaxed);
     }
 
-    // Built-in always-on High-Pass Filter controls (real-time safe)
+    // Built-in always-on Default Input High-Pass Filter controls (real-time safe)
     void setHpfEnabled(bool enabled) noexcept { hpfEnabledAtomic.store(enabled, std::memory_order_relaxed); }
     bool isHpfEnabled() const noexcept { return hpfEnabledAtomic.load(std::memory_order_relaxed); }
     void setHpfCutoffHz(float hz) noexcept { hpfCutoffHzAtomic.store(juce::jlimit(20.0f, 400.0f, hz), std::memory_order_relaxed); }
@@ -76,7 +91,6 @@ public:
     void notifyBpmChanged(double bpm) noexcept;
 
     float getInputPeak() const noexcept { return inputPeakAtomic.load(std::memory_order_relaxed); }
-    float getHpfOutputPeak() const noexcept { return hpfPeakAtomic.load(std::memory_order_relaxed); }
     float getOutputPeak() const noexcept { return outputPeakAtomic.load(std::memory_order_relaxed); }
     bool didInputClipRecently() const noexcept { return inputPeakAtomic.load(std::memory_order_relaxed) >= 0.98f; }
 
@@ -88,7 +102,6 @@ private:
     struct GraphStep
     {
         int outputBufferIdx = -1;
-        bool isHpf = false;
         FxSlotNode* slot = nullptr;
         std::vector<int> inputBufferIndices;
     };
@@ -100,20 +113,25 @@ private:
     int maxBlockSamples = 512;
 
     // Pre-allocated node output buffers:
-    //   [0] = DRY IN, [1] = INPUT HPF, [2 .. 2+N-1] = slots[0..N-1]
+    //   rawDryBuffer   = unfiltered hardware input (for Stage Tuner & Audition Dry)
+    //   nodeOutputs[0] = DRY IN output into graph (filtered by Default Input HPF when enabled)
+    //   nodeOutputs[1 .. N] = slots[0..N-1]
+    juce::AudioBuffer<float> rawDryBuffer;
     std::vector<juce::AudioBuffer<float>> nodeOutputs;
     juce::AudioBuffer<float> nodeInputScratch;
     juce::AudioBuffer<float> wetOutBuffer;
-    std::vector<float> tunerMonoScratch;
 
     std::vector<GraphStep> compiledSteps;
     std::vector<int> wetOutInputIndices;
 
-    // Zero-latency cascaded 2nd-order StateVariableTPT Butterworth High-Pass Filter (12 or 24 dB/oct)
-    juce::dsp::StateVariableTPTFilter<float> hpfStage1;
-    juce::dsp::StateVariableTPTFilter<float> hpfStage2;
-    float appliedHpfCutoffHz = -1.0f;
-    int appliedHpfSlopeDb = -1;
+    // Shared zero-latency cascaded Butterworth High-Pass Filter (12 or 24 dB/oct)
+    ButterworthHighPass inputHpf;
+
+    std::atomic<int> inputChannelLeftAtomic { 0 };
+    std::atomic<int> inputChannelRightAtomic { -1 };
+    std::atomic<int> outputChannelLeftAtomic { 0 };
+    std::atomic<int> outputChannelRightAtomic { 1 };
+    std::atomic<bool> feedTunerAtomic { true };
 
     std::atomic<bool> removeDryPolarityFlipAtomic { true };
     std::atomic<float> wetMasterGainAtomic { 1.0f };
@@ -123,14 +141,11 @@ private:
     std::atomic<int> hpfSlopeDbAtomic { 24 };
 
     std::atomic<float> inputPeakAtomic { 0.0f };
-    std::atomic<float> hpfPeakAtomic { 0.0f };
     std::atomic<float> outputPeakAtomic { 0.0f };
 
     float lastMasterGainAudio = 1.0f;
     ExpGainRamp masterGainRamp;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> dryAuditionSmooth;
-
-    void updateHpfFilterIfNeeded() noexcept;
 };
 
 } // namespace brassboard

@@ -1,28 +1,23 @@
 #include "Audio/AudioEngine.h"
-#include "Audio/PolyPitchShifterProcessor.h"
 #include <algorithm>
 #include <cmath>
 
 namespace brassboard {
 
 AudioEngine::AudioEngine()
+    : pluginCatalog(getAppDataDirectory())
 {
-    juce::addDefaultFormatsToManager(formatManager);
     activeRuntime = std::make_shared<ActiveRuntime>();
     activeConfig = RigSet::createEmptyDefault("Trumpet Starter");
+    tunerAccumScratch.assign(4096, 0.0f);
     for (auto& v : pedalPressed) v.store(false);
     for (auto& v : pedalToggleState) v.store(false);
     expressionValues[0].store(1.0f);
     expressionValues[1].store(0.0f);
-    loadCachedPluginList();
-    loadStarredPlugins();
 }
 
 AudioEngine::~AudioEngine()
 {
-    cancelScanRequested.store(true, std::memory_order_relaxed);
-    if (backgroundScanThread.joinable())
-        backgroundScanThread.join();
     shutdownAudio();
 }
 
@@ -167,462 +162,93 @@ juce::StringArray AudioEngine::getOutputChannelNames() const
     return { "Output 1", "Output 2", "Output 3", "Output 4", "Output 5", "Output 6", "Output 7", "Output 8" };
 }
 
-void AudioEngine::loadCachedPluginList()
-{
-    const juce::ScopedLock sl(pluginListLock);
-    const auto cacheFile = getAppDataDirectory().getChildFile("plugins_cache.xml");
-    if (cacheFile.existsAsFile())
-    {
-        if (auto xml = juce::XmlDocument::parse(cacheFile))
-            knownPlugins.recreateFromXml(*xml);
-    }
-}
-
-void AudioEngine::saveCachedPluginList() const
-{
-    const juce::ScopedLock sl(pluginListLock);
-    const auto cacheFile = getAppDataDirectory().getChildFile("plugins_cache.xml");
-    if (auto xml = knownPlugins.createXml())
-        xml->writeTo(cacheFile);
-}
-
-juce::String AudioEngine::makePluginStarKey(const juce::PluginDescription& desc)
-{
-    return desc.pluginFormatName + "::" + desc.name + "::" + desc.fileOrIdentifier;
-}
-
-void AudioEngine::loadStarredPlugins()
-{
-    const juce::ScopedLock sl(pluginListLock);
-    starredPluginKeys.clear();
-    const auto file = getAppDataDirectory().getChildFile("starred_plugins.json");
-    if (!file.existsAsFile())
-    {
-        hasSavedStarsFile = false;
-        return;
-    }
-
-    hasSavedStarsFile = true;
-    const auto parsed = juce::JSON::parse(file);
-    if (auto* arr = parsed.getArray())
-    {
-        for (const auto& item : *arr)
-        {
-            const auto key = item.toString();
-            if (key.isNotEmpty())
-                starredPluginKeys.insert(key);
-        }
-    }
-}
-
-void AudioEngine::saveStarredPlugins() const
-{
-    const juce::ScopedLock sl(pluginListLock);
-    juce::Array<juce::var> arr;
-    for (const auto& k : starredPluginKeys)
-        arr.add(k);
-    const auto file = getAppDataDirectory().getChildFile("starred_plugins.json");
-    file.replaceWithText(juce::JSON::toString(juce::var(arr), true));
-}
-
-bool AudioEngine::isPluginStarred(const juce::PluginDescription& desc) const
-{
-    const juce::ScopedLock sl(pluginListLock);
-    return starredPluginKeys.find(makePluginStarKey(desc)) != starredPluginKeys.end();
-}
-
-void AudioEngine::setPluginStarred(const juce::PluginDescription& desc, bool starred)
-{
-    {
-        const juce::ScopedLock sl(pluginListLock);
-        hasSavedStarsFile = true;
-        const auto key = makePluginStarKey(desc);
-        if (starred)
-            starredPluginKeys.insert(key);
-        else
-            starredPluginKeys.erase(key);
-    }
-    saveStarredPlugins();
-}
-
-bool AudioEngine::togglePluginStarred(const juce::PluginDescription& desc)
-{
-    bool nowStarred = false;
-    {
-        const juce::ScopedLock sl(pluginListLock);
-        hasSavedStarsFile = true;
-        const auto key = makePluginStarKey(desc);
-        if (starredPluginKeys.find(key) != starredPluginKeys.end())
-        {
-            starredPluginKeys.erase(key);
-            nowStarred = false;
-        }
-        else
-        {
-            starredPluginKeys.insert(key);
-            nowStarred = true;
-        }
-    }
-    saveStarredPlugins();
-    return nowStarred;
-}
-
-std::vector<juce::PluginDescription> AudioEngine::getBuiltInPluginDescriptions()
-{
-    return {
-        PolyPitchShifterProcessor::createPluginDescription()
-    };
-}
-
-std::unique_ptr<juce::AudioProcessor> AudioEngine::createProcessorForDescription(const juce::PluginDescription& desc,
-                                                                                 double sampleRate,
-                                                                                 int blockSize,
-                                                                                 juce::String& outError) const
-{
-    if (desc.pluginFormatName == PolyPitchShifterProcessor::kBuiltinFormatName ||
-        desc.fileOrIdentifier == PolyPitchShifterProcessor::kBuiltinIdentifier)
-    {
-        return std::make_unique<PolyPitchShifterProcessor>();
-    }
-
-    return formatManager.createPluginInstance(desc, sampleRate, blockSize, outError);
-}
-
-std::vector<juce::PluginDescription> AudioEngine::getSortedPlugins(bool starredFirst) const
-{
-    std::vector<juce::PluginDescription> list;
-    {
-        const juce::ScopedLock sl(pluginListLock);
-        for (const auto& d : getBuiltInPluginDescriptions())
-            list.push_back(d);
-
-        for (const auto& d : knownPlugins.getTypes())
-        {
-            if (!d.isInstrument)
-                list.push_back(d);
-        }
-
-        std::sort(list.begin(), list.end(), [&](const juce::PluginDescription& a, const juce::PluginDescription& b)
-        {
-            if (starredFirst)
-            {
-                const bool aStar = (starredPluginKeys.find(makePluginStarKey(a)) != starredPluginKeys.end());
-                const bool bStar = (starredPluginKeys.find(makePluginStarKey(b)) != starredPluginKeys.end());
-                if (aStar != bStar)
-                    return aStar; // Starred always first!
-            }
-            const bool aBuiltin = (a.pluginFormatName == PolyPitchShifterProcessor::kBuiltinFormatName);
-            const bool bBuiltin = (b.pluginFormatName == PolyPitchShifterProcessor::kBuiltinFormatName);
-            if (aBuiltin != bBuiltin)
-                return aBuiltin; // Built-in BrassBoard DSP FX stay easy to find at top of unstarred list
-            const int nameCmp = a.name.compareIgnoreCase(b.name);
-            if (nameCmp != 0)
-                return nameCmp < 0;
-            return a.pluginFormatName.compareIgnoreCase(b.pluginFormatName) < 0;
-        });
-    }
-    return list;
-}
-
-namespace {
-
-// Inspects a VST3 bundle's Contents/Resources/moduleinfo.json without loading its binary,
-// so instrument plugins (Kontakt 7, Serum 2, BBC SO, etc.) are never dlopen'd into BrassBoard.
-bool vst3ModuleInfoLooksLikeInstrumentOnly(const juce::String& vst3Path)
-{
-    const juce::File bundle(vst3Path);
-    if (!bundle.exists())
-        return false;
-
-    const auto modInfo = bundle.getChildFile("Contents").getChildFile("Resources").getChildFile("moduleinfo.json");
-    if (!modInfo.existsAsFile())
-        return false;
-
-    const auto parsed = juce::JSON::parse(modInfo);
-    auto* root = parsed.getDynamicObject();
-    if (root == nullptr)
-        return false;
-
-    auto* classes = root->getProperty("Classes").getArray();
-    if (classes == nullptr || classes->isEmpty())
-        return false;
-
-    bool sawAudioEffect = false;
-    bool sawInstrument = false;
-    for (const auto& clsVar : *classes)
-    {
-        auto* cls = clsVar.getDynamicObject();
-        if (cls == nullptr)
-            continue;
-        if (cls->getProperty("Category").toString() != "Audio Module Class")
-            continue;
-
-        if (auto* subCats = cls->getProperty("Sub Categories").getArray())
-        {
-            bool isInst = false;
-            for (const auto& sc : *subCats)
-            {
-                const auto s = sc.toString();
-                if (s.equalsIgnoreCase("Instrument") || s.equalsIgnoreCase("Synth") || s.equalsIgnoreCase("Sampler"))
-                    isInst = true;
-            }
-            if (isInst)
-                sawInstrument = true;
-            else
-                sawAudioEffect = true;
-        }
-    }
-
-    return sawInstrument && !sawAudioEffect;
-}
-
-} // namespace
-
-int AudioEngine::scanPlugins(const juce::StringArray& priorityFilter,
-                             std::function<void(const juce::String&)> progressCallback)
-{
-    int newlyAdded = 0;
-    const auto deadMansPedal = getAppDataDirectory().getChildFile("scan_crash_guard.txt");
-    const auto skippedCacheFile = getAppDataDirectory().getChildFile("scanned_skipped_plugins.txt");
-
-    juce::StringArray skippedIds;
-    if (skippedCacheFile.existsAsFile())
-        skippedIds.addLines(skippedCacheFile.loadFileAsString());
-    bool skippedDirty = false;
-
-    // If a previous scan crashed on a broken third-party binary, add it to the blacklist automatically
-    if (deadMansPedal.existsAsFile())
-    {
-        const auto crashedId = deadMansPedal.loadFileAsString().trim();
-        if (crashedId.isNotEmpty())
-        {
-            const juce::ScopedLock sl(pluginListLock);
-            knownPlugins.addToBlacklist(crashedId);
-        }
-        deadMansPedal.deleteFile();
-    }
-
-    for (auto* format : formatManager.getFormats())
-    {
-        if (format == nullptr || cancelScanRequested.load(std::memory_order_relaxed))
-            continue;
-
-        const juce::String fmtName = format->getName();
-        if (fmtName != "AudioUnit" && fmtName != "VST3")
-            continue;
-
-        auto searchPaths = format->getDefaultLocationsToSearch();
-        auto foundIds = format->searchPathsForPlugins(searchPaths, true, false);
-
-        for (const auto& idOrPath : foundIds)
-        {
-            if (cancelScanRequested.load(std::memory_order_relaxed))
-                break;
-
-            // Skip previously confirmed instruments/non-FX without loading their binaries again
-            const juce::String skipKey = fmtName + "::" + idOrPath;
-            if (skippedIds.contains(skipKey))
-                continue;
-
-            // Get human-readable plugin name without loading the binary into memory!
-            const juce::String pluginDisplayName = format->getNameOfPluginFromIdentifier(idOrPath);
-
-            // Skip pure virtual instruments & offline restoration / ARA hooks before loading their binaries
-            if (idOrPath.containsIgnoreCase("ARAAUHook") ||
-                idOrPath.containsIgnoreCase("AppleAES3") ||
-                idOrPath.containsIgnoreCase("/aumu,") ||
-                idOrPath.containsIgnoreCase("Instruments/") ||
-                idOrPath.containsIgnoreCase("iZRX") ||
-                pluginDisplayName.containsIgnoreCase("RX 10") ||
-                pluginDisplayName.containsIgnoreCase("RX 11") ||
-                idOrPath.containsIgnoreCase("RX 10") ||
-                idOrPath.containsIgnoreCase("RX 11") ||
-                idOrPath.containsIgnoreCase("Kontakt") ||
-                idOrPath.containsIgnoreCase("BBC Symphony Orchestra") ||
-                idOrPath.containsIgnoreCase("SINE Player") ||
-                idOrPath.containsIgnoreCase("Serum") ||
-                idOrPath.containsIgnoreCase("/XO.vst3") ||
-                pluginDisplayName.containsIgnoreCase("Kontakt"))
-            {
-                continue;
-            }
-
-            if (fmtName == "VST3" && vst3ModuleInfoLooksLikeInstrumentOnly(idOrPath))
-            {
-                skippedIds.addIfNotAlreadyThere(skipKey);
-                skippedDirty = true;
-                continue;
-            }
-
-            if (!priorityFilter.isEmpty())
-            {
-                bool matches = false;
-                for (const auto& kw : priorityFilter)
-                {
-                    if (pluginDisplayName.containsIgnoreCase(kw) || idOrPath.containsIgnoreCase(kw))
-                    {
-                        matches = true;
-                        break;
-                    }
-                }
-                if (!matches)
-                    continue;
-            }
-
-            // Skip if already in knownPlugins or blacklisted
-            bool alreadyKnown = false;
-            {
-                const juce::ScopedLock sl(pluginListLock);
-                if (knownPlugins.getBlacklistedFiles().contains(idOrPath))
-                    alreadyKnown = true;
-                else
-                {
-                    for (const auto& existing : knownPlugins.getTypes())
-                    {
-                        if (existing.fileOrIdentifier == idOrPath && existing.pluginFormatName == fmtName)
-                        {
-                            alreadyKnown = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (alreadyKnown)
-                continue;
-
-            if (progressCallback)
-                progressCallback(fmtName + ": " + (pluginDisplayName.isNotEmpty() ? pluginDisplayName : juce::File(idOrPath).getFileName()));
-
-            deadMansPedal.replaceWithText(idOrPath);
-
-            juce::OwnedArray<juce::PluginDescription> results;
-            format->findAllTypesForFile(results, idOrPath);
-            bool foundAnyFx = false;
-            {
-                const juce::ScopedLock sl(pluginListLock);
-                for (auto* desc : results)
-                {
-                    if (desc == nullptr || desc->isInstrument)
-                        continue;
-
-                    foundAnyFx = true;
-                    if (knownPlugins.addType(*desc))
-                    {
-                        ++newlyAdded;
-                        // On very first run before user edits stars, pre-star Pro-R & Timeless 3
-                        if (!hasSavedStarsFile &&
-                            (desc->name.containsIgnoreCase("Pro-R") || desc->name.containsIgnoreCase("Timeless 3")))
-                        {
-                            starredPluginKeys.insert(makePluginStarKey(*desc));
-                        }
-                    }
-                }
-            }
-
-            if (!foundAnyFx)
-            {
-                skippedIds.addIfNotAlreadyThere(skipKey);
-                skippedDirty = true;
-            }
-
-            deadMansPedal.deleteFile();
-        }
-    }
-
-    if (skippedDirty)
-        skippedCacheFile.replaceWithText(skippedIds.joinIntoString("\n"));
-
-    if (newlyAdded > 0)
-    {
-        saveCachedPluginList();
-        if (!hasSavedStarsFile && !starredPluginKeys.empty())
-        {
-            hasSavedStarsFile = true;
-            saveStarredPlugins();
-        }
-    }
-
-    return newlyAdded;
-}
-
-void AudioEngine::startBackgroundFullScan(std::function<void(const juce::String&)> onProgress,
-                                          std::function<void(int)> onFinished)
-{
-    if (scanningInProgress.exchange(true))
-        return;
-
-    if (backgroundScanThread.joinable())
-        backgroundScanThread.join();
-
-    cancelScanRequested.store(false, std::memory_order_relaxed);
-    backgroundScanThread = std::thread([this, onProgress = std::move(onProgress), onFinished = std::move(onFinished)]()
-    {
-        const int added = scanPlugins({}, [onProgress](const juce::String& status)
-        {
-            if (onProgress)
-                juce::MessageManager::callAsync([onProgress, status]() { onProgress(status); });
-        });
-
-        scanningInProgress.store(false, std::memory_order_relaxed);
-        if (onFinished)
-            juce::MessageManager::callAsync([onFinished, added]() { onFinished(added); });
-    });
-}
-
-std::optional<juce::PluginDescription> AudioEngine::findPluginByName(const juce::String& nameContains,
-                                                                     const juce::String& preferredFormat) const
-{
-    std::optional<juce::PluginDescription> fallback;
-    for (const auto& desc : getBuiltInPluginDescriptions())
-    {
-        if (desc.name.containsIgnoreCase(nameContains) || desc.descriptiveName.containsIgnoreCase(nameContains))
-        {
-            if (preferredFormat.isEmpty() || desc.pluginFormatName.equalsIgnoreCase(preferredFormat))
-                return desc;
-            if (!fallback.has_value())
-                fallback = desc;
-        }
-    }
-
-    const juce::ScopedLock sl(pluginListLock);
-    for (const auto& desc : knownPlugins.getTypes())
-    {
-        if (desc.name.containsIgnoreCase(nameContains) && !desc.isInstrument)
-        {
-            if (preferredFormat.isEmpty() || desc.pluginFormatName.equalsIgnoreCase(preferredFormat))
-                return desc;
-            if (!fallback.has_value())
-                fallback = desc;
-        }
-    }
-    return fallback;
-}
-
 std::shared_ptr<AudioEngine::ActiveRuntime> AudioEngine::getRuntimeSnapshot() const
 {
     const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
     return activeRuntime;
 }
 
-void AudioEngine::swapRuntime(std::shared_ptr<ActiveRuntime> newRuntime)
+void AudioEngine::swapRuntime(std::shared_ptr<ActiveRuntime> newRuntime,
+                              bool releaseOldChannels,
+                              bool applyFadeIn)
 {
     std::shared_ptr<ActiveRuntime> oldRuntime;
     {
-        // Wait for any in-flight CoreAudio callback to finish before swapping & tearing down old plugins
+        // Always hold CoreAudio callback lock while replacing activeRuntime so:
+        // 1. audioDeviceIOCallbackWithContext needs zero locks and zero shared_ptr refcounting, and
+        // 2. oldRuntime (and any old ChannelStrip buffers/plugins) is ALWAYS destroyed here on the message thread.
         const juce::ScopedLock audioLock(deviceManager.getAudioCallbackLock());
         const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-        oldRuntime = activeRuntime;
+        oldRuntime = std::move(activeRuntime);
         activeRuntime = std::move(newRuntime);
-        // Brief 5 ms fade-in to guarantee zero pop/click on Set switch
-        postSwapFadeSamples.store(static_cast<int>(currentSampleRate.load() * 0.005), std::memory_order_relaxed);
+        if (applyFadeIn)
+            postSwapFadeSamples.store(static_cast<int>(currentSampleRate.load(std::memory_order_relaxed) * 0.005),
+                                      std::memory_order_relaxed);
     }
 
-    // Release old runtime safely now that CoreAudio is guaranteed to be on newRuntime
-    if (oldRuntime)
+    if (releaseOldChannels && oldRuntime)
     {
         for (auto& ch : oldRuntime->channels)
             if (ch) ch->releaseResources();
     }
+}
+
+void AudioEngine::rebuildRuntimeKeepingLiveSlots(const juce::String& addToChannelId,
+                                                 std::shared_ptr<FxSlotNode> addedSlot,
+                                                 const juce::String& removeSlotId,
+                                                 std::shared_ptr<FxSlotNode>* outRemovedSlot)
+{
+    const double sr = currentSampleRate.load(std::memory_order_relaxed);
+    const int bs = std::max(64, currentBlockSize.load(std::memory_order_relaxed));
+
+    auto oldRuntime = getRuntimeSnapshot();
+    auto newRuntime = std::make_shared<ActiveRuntime>();
+
+    for (const auto& chCfg : activeConfig.channels)
+    {
+        std::shared_ptr<ChannelStrip> oldStrip;
+        if (oldRuntime)
+        {
+            for (const auto& c : oldRuntime->channels)
+                if (c && c->getId() == chCfg.id) { oldStrip = c; break; }
+        }
+
+        auto newStrip = std::make_shared<ChannelStrip>(chCfg);
+        if (oldStrip)
+        {
+            newStrip->setRemoveDryPolarityFlip(oldStrip->getRemoveDryPolarityFlip());
+            newStrip->setWetMasterGain(oldStrip->getWetMasterGain());
+            newStrip->setHpfEnabled(oldStrip->isHpfEnabled());
+            newStrip->setHpfCutoffHz(oldStrip->getHpfCutoffHz());
+            newStrip->setHpfSlopeDb(oldStrip->getHpfSlopeDb());
+
+            if (outRemovedSlot != nullptr && removeSlotId.isNotEmpty())
+            {
+                if (auto rem = oldStrip->findSlotById(removeSlotId))
+                    *outRemovedSlot = std::move(rem);
+            }
+
+            for (const auto& slotCfg : chCfg.fxChain)
+            {
+                if (slotCfg.id == removeSlotId)
+                    continue;
+                if (addedSlot && chCfg.id == addToChannelId && slotCfg.id == addedSlot->getId())
+                    newStrip->addSlot(addedSlot);
+                else if (auto liveSlot = oldStrip->findSlotById(slotCfg.id))
+                    newStrip->addSlot(liveSlot);
+            }
+        }
+        else if (addedSlot && chCfg.id == addToChannelId)
+        {
+            newStrip->addSlot(addedSlot);
+        }
+
+        // Prepare ONLY the new ChannelStrip wrapper & DAG plan — never re-prepare surviving live FxSlotNodes!
+        newStrip->prepareStripOnly(sr, bs);
+        newRuntime->channels.push_back(std::move(newStrip));
+    }
+
+    swapRuntime(std::move(newRuntime), false, false);
 }
 
 bool AudioEngine::loadRigSet(const RigSet& newSet, juce::String* outWarnings)
@@ -646,6 +272,7 @@ bool AudioEngine::loadRigSet(const RigSet& newSet, juce::String* outWarnings)
 
     for (auto& chCfg : sanitizedSet.channels)
     {
+        chCfg.migrateLegacyInputHpfConnections();
         chCfg.ensureDefaultPatchConnections();
         auto strip = std::make_shared<ChannelStrip>(chCfg);
 
@@ -679,7 +306,7 @@ bool AudioEngine::loadRigSet(const RigSet& newSet, juce::String* outWarnings)
                 if (state.fromBase64Encoding(slotCfg.pluginStateBase64) && state.getSize() > 0)
                     slotNode->getProcessor()->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
             }
-            else if (slotCfg.wetMode == WetExtractionMode::Plugin100PercentWet)
+            else if (!isPreFxUtilityPluginName(slotCfg.pluginDesc.name))
             {
                 slotNode->autoConfigureWetOnly();
             }
@@ -696,7 +323,8 @@ bool AudioEngine::loadRigSet(const RigSet& newSet, juce::String* outWarnings)
         const juce::SpinLock::ScopedLockType sl(midiConfigLock);
         activeConfig = sanitizedSet;
     }
-    swapRuntime(newRuntime);
+    swapRuntime(newRuntime, true, true);
+    syncDerivedSlotRoles(false);
     applyInitialPedalStates();
 
     if (outWarnings != nullptr && !warnings.isEmpty())
@@ -747,7 +375,21 @@ void AudioEngine::applyInitialPedalStates()
         else if (exp.targetType == ExpressionTargetType::SlotWetGain)
         {
             if (auto slot = findLiveSlot(exp.targetChannelId, exp.targetSlotId))
+            {
                 slot->setWetZeroReset(exp.resetTailsOnGateClose);
+
+                bool hasButtonForSlot = false;
+                for (const auto& p : activeConfig.fcbPedals)
+                {
+                    if (p.action == PedalActionType::ToggleFxSlot && p.targetSlotId == exp.targetSlotId)
+                    {
+                        hasButtonForSlot = true;
+                        break;
+                    }
+                }
+                if (!hasButtonForSlot && !slot->isAlwaysOnUtility())
+                    slot->setSendGain(1.0f, CutoffMode::InputGateTails, false, 0.0f);
+            }
         }
     }
 }
@@ -782,7 +424,6 @@ RigSet AudioEngine::captureCurrentRigSet() const
                         slotCfg.alwaysOnUtility = liveSlot->isAlwaysOnUtility();
                         slotCfg.cutoffMode = liveSlot->getCutoffMode();
                         slotCfg.resetTailsOnGateClose = liveSlot->getResetTailsOnGateClose();
-                        slotCfg.wetMode = liveSlot->getWetExtractionMode();
                         slotCfg.wetGain = liveSlot->getWetGain();
                     }
                 }
@@ -799,6 +440,10 @@ juce::String AudioEngine::addPluginSlot(const juce::String& channelId,
                                         bool autoSetWetOnly,
                                         juce::String* outError)
 {
+    auto* ch = activeConfig.findChannel(channelId);
+    if (ch == nullptr)
+        return {};
+
     const double sr = currentSampleRate.load(std::memory_order_relaxed);
     const int bs = std::max(64, currentBlockSize.load(std::memory_order_relaxed));
 
@@ -816,100 +461,46 @@ juce::String AudioEngine::addPluginSlot(const juce::String& channelId,
     cfg.pluginDesc = desc;
     cfg.startEnabled = false;
     cfg.cutoffMode = CutoffMode::InputGateTails;
-    cfg.wetMode = WetExtractionMode::Plugin100PercentWet;
     cfg.wetGain = 1.0f;
 
-    // Auto-detect utility/EQ plugins so they default to Always-On Utility (pre-FX conditioning)
-    const auto lowerName = desc.name.toLowerCase();
-    const bool looksLikeEqOrUtility = lowerName.contains("pro-q") || lowerName.contains(" eq") ||
-                                      lowerName.endsWith("eq") || lowerName.contains("equalizer") ||
-                                      lowerName.contains("pro-c") || lowerName.contains("pro-g") ||
-                                      lowerName.contains("pro-mb") || lowerName.contains("soothe");
-    cfg.alwaysOnUtility = looksLikeEqOrUtility;
+    // Auto-detect pre-FX utility/EQ/High-Pass plugins so default wiring keeps them inline (not straight to WET OUT)
+    // and skips forcing Mix=100%. Note: actual Always-On vs Pedal-Controlled role is derived automatically
+    // from whether any button or expression pedal controls the slot's input or output volume.
+    const bool looksLikePreFxUtility = isPreFxUtilityPluginName(desc.name);
+    cfg.alwaysOnUtility = true; // Newly added node has no pedal assigned yet -> always-on until mapped
 
+    const auto lowerName = desc.name.toLowerCase();
     if (lowerName.contains("timeless") || lowerName.contains("delay") || lowerName.contains("echo"))
         cfg.delaySync.mode = DelaySyncMode::HostBpmSync;
 
     auto newNode = std::make_shared<FxSlotNode>(cfg, std::move(instance));
     newNode->prepareToPlay(sr, bs, &tempoClock);
 
-    if (autoSetWetOnly && !cfg.alwaysOnUtility)
+    if (autoSetWetOnly && !looksLikePreFxUtility)
         newNode->autoConfigureWetOnly();
 
     newNode->captureStateIntoConfig();
 
-    // Add to activeConfig + smart default patch cables
-    bool foundChannel = false;
-    for (auto& ch : activeConfig.channels)
+    ch->ensureDefaultPatchConnections();
+    const float offsetIdx = static_cast<float>(ch->fxChain.size());
+    auto slotCopy = newNode->getConfig();
+    slotCopy.nodeX = looksLikePreFxUtility ? 230.0f : (300.0f + std::fmod(offsetIdx, 2.0f) * 185.0f);
+    slotCopy.nodeY = 42.0f + offsetIdx * 82.0f;
+
+    // Choose clean default feed source: existing pre-FX utility if present, else DRY IN (with default HPF)
+    juce::String feedSrc = kNodeDryIn;
+    for (const auto& existing : ch->fxChain)
     {
-        if (ch.id == channelId)
-        {
-            ch.ensureDefaultPatchConnections();
-            const float offsetIdx = static_cast<float>(ch.fxChain.size());
-            auto slotCopy = newNode->getConfig();
-            slotCopy.nodeX = cfg.alwaysOnUtility ? 350.0f : (380.0f + std::fmod(offsetIdx, 2.0f) * 185.0f);
-            slotCopy.nodeY = 55.0f + offsetIdx * 82.0f;
-
-            // Choose clean default feed source: existing always-on EQ if present, else HPF
-            juce::String feedSrc = kNodeInputHpf;
-            for (const auto& existing : ch.fxChain)
-                if (existing.alwaysOnUtility)
-                    feedSrc = existing.id;
-
-            ch.fxChain.push_back(slotCopy);
-
-            if (slotCopy.alwaysOnUtility)
-            {
-                ch.patchConnections.push_back({ feedSrc, slotCopy.id });
-            }
-            else
-            {
-                ch.patchConnections.push_back({ feedSrc, slotCopy.id });
-                ch.patchConnections.push_back({ slotCopy.id, kNodeWetOut });
-            }
-
-            foundChannel = true;
-            break;
-        }
-    }
-    if (!foundChannel)
-        return {};
-
-    // Rebuild lightweight runtime wrapper sharing existing live FxSlotNodes + newNode
-    auto oldRuntime = getRuntimeSnapshot();
-    auto newRuntime = std::make_shared<ActiveRuntime>();
-    for (const auto& chCfg : activeConfig.channels)
-    {
-        std::shared_ptr<ChannelStrip> oldStrip;
-        if (oldRuntime)
-        {
-            for (const auto& c : oldRuntime->channels)
-                if (c && c->getId() == chCfg.id) { oldStrip = c; break; }
-        }
-
-        auto newStrip = std::make_shared<ChannelStrip>(chCfg);
-        if (oldStrip)
-        {
-            newStrip->setRemoveDryPolarityFlip(oldStrip->getRemoveDryPolarityFlip());
-            newStrip->setWetMasterGain(oldStrip->getWetMasterGain());
-            newStrip->setHpfEnabled(oldStrip->isHpfEnabled());
-            newStrip->setHpfCutoffHz(oldStrip->getHpfCutoffHz());
-            newStrip->setHpfSlopeDb(oldStrip->getHpfSlopeDb());
-            for (const auto& existingSlot : oldStrip->getSlots())
-                newStrip->addSlot(existingSlot);
-        }
-        if (chCfg.id == channelId)
-            newStrip->addSlot(newNode);
-
-        // Prepare ONLY the new ChannelStrip wrapper & DAG plan — never re-prepare already-live FxSlotNodes!
-        newStrip->prepareStripOnly(sr, bs);
-        newRuntime->channels.push_back(newStrip);
+        if (isPreFxUtilityPluginName(existing.pluginDesc.name))
+            feedSrc = existing.id;
     }
 
-    {
-        const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-        activeRuntime = newRuntime;
-    }
+    ch->fxChain.push_back(slotCopy);
+    ch->patchConnections.push_back({ feedSrc, slotCopy.id });
+    if (!looksLikePreFxUtility)
+        ch->patchConnections.push_back({ slotCopy.id, kNodeWetOut });
+
+    rebuildRuntimeKeepingLiveSlots(channelId, newNode);
 
     if (onRigStructureChanged)
         onRigStructureChanged();
@@ -919,30 +510,22 @@ juce::String AudioEngine::addPluginSlot(const juce::String& channelId,
 
 bool AudioEngine::removePluginSlot(const juce::String& channelId, const juce::String& slotId)
 {
-    bool removed = false;
-    for (auto& ch : activeConfig.channels)
-    {
-        if (ch.id == channelId)
-        {
-            auto it = std::remove_if(ch.fxChain.begin(), ch.fxChain.end(),
-                                     [&](const FxSlotConfig& s) { return s.id == slotId; });
-            if (it != ch.fxChain.end())
-            {
-                ch.fxChain.erase(it, ch.fxChain.end());
-                removed = true;
-            }
-            // Also remove any patch cables attached to this removed node
-            ch.patchConnections.erase(
-                std::remove_if(ch.patchConnections.begin(), ch.patchConnections.end(),
-                               [&](const PatchConnection& c) { return c.fromNodeId == slotId || c.toNodeId == slotId; }),
-                ch.patchConnections.end());
-            break;
-        }
-    }
-    if (!removed)
+    auto* ch = activeConfig.findChannel(channelId);
+    if (ch == nullptr)
         return false;
 
-    // Clear any pedal/expression references to this slot
+    auto it = std::remove_if(ch->fxChain.begin(), ch->fxChain.end(),
+                             [&](const FxSlotConfig& s) { return s.id == slotId; });
+    if (it == ch->fxChain.end())
+        return false;
+
+    ch->fxChain.erase(it, ch->fxChain.end());
+    ch->patchConnections.erase(
+        std::remove_if(ch->patchConnections.begin(), ch->patchConnections.end(),
+                       [&](const PatchConnection& c) { return c.fromNodeId == slotId || c.toNodeId == slotId; }),
+        ch->patchConnections.end());
+
+    // Clear any pedal/expression references to this removed slot
     {
         const juce::SpinLock::ScopedLockType sl(midiConfigLock);
         for (auto& p : activeConfig.fcbPedals)
@@ -959,53 +542,14 @@ bool AudioEngine::removePluginSlot(const juce::String& channelId, const juce::St
             {
                 e.targetType = ExpressionTargetType::Unassigned;
                 e.targetSlotId.clear();
+                e.targetParamIndex = -1;
+                e.targetParamName.clear();
             }
         }
     }
 
-    const double sr = currentSampleRate.load(std::memory_order_relaxed);
-    const int bs = std::max(64, currentBlockSize.load(std::memory_order_relaxed));
-
-    auto oldRuntime = getRuntimeSnapshot();
-    auto newRuntime = std::make_shared<ActiveRuntime>();
     std::shared_ptr<FxSlotNode> removedSlot;
-
-    for (const auto& chCfg : activeConfig.channels)
-    {
-        auto newStrip = std::make_shared<ChannelStrip>(chCfg);
-        if (oldRuntime)
-        {
-            for (const auto& c : oldRuntime->channels)
-            {
-                if (c && c->getId() == chCfg.id)
-                {
-                    newStrip->setRemoveDryPolarityFlip(c->getRemoveDryPolarityFlip());
-                    newStrip->setWetMasterGain(c->getWetMasterGain());
-                    newStrip->setHpfEnabled(c->isHpfEnabled());
-                    newStrip->setHpfCutoffHz(c->getHpfCutoffHz());
-                    newStrip->setHpfSlopeDb(c->getHpfSlopeDb());
-                    for (const auto& s : c->getSlots())
-                    {
-                        if (s && s->getId() == slotId)
-                            removedSlot = s;
-                        else if (s)
-                            newStrip->addSlot(s);
-                    }
-                    break;
-                }
-            }
-        }
-        // Prepare ONLY the new ChannelStrip wrapper — never re-prepare surviving live FxSlotNodes!
-        newStrip->prepareStripOnly(sr, bs);
-        newRuntime->channels.push_back(newStrip);
-    }
-
-    {
-        // Wait for any in-flight CoreAudio callback to exit before releasing removedSlot!
-        const juce::ScopedLock audioLock(deviceManager.getAudioCallbackLock());
-        const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-        activeRuntime = newRuntime;
-    }
+    rebuildRuntimeKeepingLiveSlots({}, nullptr, slotId, &removedSlot);
 
     if (removedSlot)
         removedSlot->releaseResources();
@@ -1016,155 +560,54 @@ bool AudioEngine::removePluginSlot(const juce::String& channelId, const juce::St
     return true;
 }
 
-void AudioEngine::rebuildRuntimeTopologyKeepingLiveSlots()
-{
-    const double sr = currentSampleRate.load(std::memory_order_relaxed);
-    const int bs = std::max(64, currentBlockSize.load(std::memory_order_relaxed));
-
-    auto oldRuntime = getRuntimeSnapshot();
-    auto newRuntime = std::make_shared<ActiveRuntime>();
-
-    for (const auto& chCfg : activeConfig.channels)
-    {
-        auto newStrip = std::make_shared<ChannelStrip>(chCfg);
-        std::shared_ptr<ChannelStrip> oldStrip;
-        if (oldRuntime)
-        {
-            for (const auto& c : oldRuntime->channels)
-                if (c && c->getId() == chCfg.id) { oldStrip = c; break; }
-        }
-        if (oldStrip)
-        {
-            newStrip->setRemoveDryPolarityFlip(oldStrip->getRemoveDryPolarityFlip());
-            newStrip->setWetMasterGain(oldStrip->getWetMasterGain());
-            newStrip->setHpfEnabled(oldStrip->isHpfEnabled());
-            newStrip->setHpfCutoffHz(oldStrip->getHpfCutoffHz());
-            newStrip->setHpfSlopeDb(oldStrip->getHpfSlopeDb());
-            for (const auto& slotCfg : chCfg.fxChain)
-            {
-                if (auto liveSlot = oldStrip->findSlotById(slotCfg.id))
-                    newStrip->addSlot(liveSlot);
-            }
-        }
-        // CRITICAL: Call prepareStripOnly() so we NEVER touch live FxSlotNodes currently executing on CoreAudio!
-        newStrip->prepareStripOnly(sr, bs);
-        newRuntime->channels.push_back(newStrip);
-    }
-
-    const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-    activeRuntime = newRuntime;
-}
-
 bool AudioEngine::addPatchConnection(const juce::String& channelId, const juce::String& fromNodeId, const juce::String& toNodeId)
 {
-    bool changed = false;
-    for (auto& ch : activeConfig.channels)
-    {
-        if (ch.id != channelId) continue;
-        if (ch.hasConnection(fromNodeId, toNodeId))
-            return false;
-        if (ch.wouldCreateCycle(fromNodeId, toNodeId))
-            return false;
-        ch.patchConnections.push_back({ fromNodeId, toNodeId });
-        changed = true;
-        break;
-    }
-    if (!changed)
+    auto* ch = activeConfig.findChannel(channelId);
+    if (ch == nullptr || ch->hasConnection(fromNodeId, toNodeId) || ch->wouldCreateCycle(fromNodeId, toNodeId))
         return false;
 
-    rebuildRuntimeTopologyKeepingLiveSlots();
+    ch->patchConnections.push_back({ fromNodeId, toNodeId });
+    rebuildRuntimeKeepingLiveSlots();
     return true;
 }
 
 bool AudioEngine::removePatchConnection(const juce::String& channelId, const juce::String& fromNodeId, const juce::String& toNodeId)
 {
-    bool changed = false;
-    for (auto& ch : activeConfig.channels)
-    {
-        if (ch.id != channelId) continue;
-        auto it = std::remove_if(ch.patchConnections.begin(), ch.patchConnections.end(),
-                                 [&](const PatchConnection& c) { return c.fromNodeId == fromNodeId && c.toNodeId == toNodeId; });
-        if (it != ch.patchConnections.end())
-        {
-            ch.patchConnections.erase(it, ch.patchConnections.end());
-            changed = true;
-        }
-        break;
-    }
-    if (!changed)
+    auto* ch = activeConfig.findChannel(channelId);
+    if (ch == nullptr)
         return false;
 
-    rebuildRuntimeTopologyKeepingLiveSlots();
+    auto it = std::remove_if(ch->patchConnections.begin(), ch->patchConnections.end(),
+                             [&](const PatchConnection& c) { return c.fromNodeId == fromNodeId && c.toNodeId == toNodeId; });
+    if (it == ch->patchConnections.end())
+        return false;
+
+    ch->patchConnections.erase(it, ch->patchConnections.end());
+    rebuildRuntimeKeepingLiveSlots();
     return true;
 }
 
 void AudioEngine::setNodePosition(const juce::String& channelId, const juce::String& nodeId, float x, float y)
 {
+    auto* ch = activeConfig.findChannel(channelId);
+    if (ch == nullptr)
+        return;
+
     const float cx = std::max(8.0f, x);
     const float cy = std::max(8.0f, y);
-    for (auto& ch : activeConfig.channels)
+    if (nodeId == kNodeDryIn)        { ch->dryInX = cx; ch->dryInY = cy; }
+    else if (nodeId == kNodeWetOut)  { ch->wetOutX = cx; ch->wetOutY = cy; }
+    else if (auto* s = ch->findSlot(nodeId))
     {
-        if (ch.id != channelId) continue;
-        if (nodeId == kNodeDryIn)        { ch.dryInX = cx; ch.dryInY = cy; }
-        else if (nodeId == kNodeInputHpf){ ch.hpfX = cx; ch.hpfY = cy; }
-        else if (nodeId == kNodeWetOut)  { ch.wetOutX = cx; ch.wetOutY = cy; }
-        else
-        {
-            for (auto& s : ch.fxChain)
-                if (s.id == nodeId) { s.nodeX = cx; s.nodeY = cy; break; }
-        }
-        break;
+        s->nodeX = cx;
+        s->nodeY = cy;
     }
 }
 
 void AudioEngine::autoLayoutChannelGraph(const juce::String& channelId)
 {
-    for (auto& ch : activeConfig.channels)
-    {
-        if (ch.id == channelId)
-        {
-            ch.autoLayoutNodes();
-            break;
-        }
-    }
-}
-
-bool AudioEngine::movePluginSlot(const juce::String& channelId, const juce::String& slotId, int delta)
-{
-    if (delta == 0)
-        return false;
-
-    bool moved = false;
-    for (auto& ch : activeConfig.channels)
-    {
-        if (ch.id == channelId)
-        {
-            for (size_t i = 0; i < ch.fxChain.size(); ++i)
-            {
-                if (ch.fxChain[i].id == slotId)
-                {
-                    const int targetIdx = static_cast<int>(i) + delta;
-                    if (targetIdx >= 0 && targetIdx < static_cast<int>(ch.fxChain.size()))
-                    {
-                        std::swap(ch.fxChain[i], ch.fxChain[static_cast<size_t>(targetIdx)]);
-                        moved = true;
-                    }
-                    break;
-                }
-            }
-            break;
-        }
-    }
-
-    if (!moved)
-        return false;
-
-    rebuildRuntimeTopologyKeepingLiveSlots();
-
-    if (onRigStructureChanged)
-        onRigStructureChanged();
-
-    return true;
+    if (auto* ch = activeConfig.findChannel(channelId))
+        ch->autoLayoutNodes();
 }
 
 juce::String AudioEngine::addInputChannel(const juce::String& name)
@@ -1182,23 +625,7 @@ juce::String AudioEngine::addInputChannel(const juce::String& name)
     ch.ensureDefaultPatchConnections();
 
     activeConfig.channels.push_back(ch);
-
-    const double sr = currentSampleRate.load(std::memory_order_relaxed);
-    const int bs = std::max(64, currentBlockSize.load(std::memory_order_relaxed));
-
-    auto oldRuntime = getRuntimeSnapshot();
-    auto newRuntime = std::make_shared<ActiveRuntime>();
-    if (oldRuntime)
-        newRuntime->channels = oldRuntime->channels;
-
-    auto newStrip = std::make_shared<ChannelStrip>(ch);
-    newStrip->prepareStripOnly(sr, bs);
-    newRuntime->channels.push_back(newStrip);
-
-    {
-        const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-        activeRuntime = newRuntime;
-    }
+    rebuildRuntimeKeepingLiveSlots();
 
     if (onRigStructureChanged)
         onRigStructureChanged();
@@ -1218,6 +645,32 @@ bool AudioEngine::removeInputChannel(const juce::String& channelId)
 
     activeConfig.channels.erase(it, activeConfig.channels.end());
 
+    // Clear any pedal or expression references pointing to the removed channel
+    {
+        const juce::SpinLock::ScopedLockType sl(midiConfigLock);
+        for (auto& p : activeConfig.fcbPedals)
+        {
+            if (p.targetChannelId == channelId)
+            {
+                if (p.action == PedalActionType::ToggleFxSlot)
+                    p.action = PedalActionType::Unassigned;
+                p.targetChannelId.clear();
+                p.targetSlotId.clear();
+            }
+        }
+        for (auto& e : activeConfig.expressionPedals)
+        {
+            if (e.targetChannelId == channelId)
+            {
+                e.targetType = ExpressionTargetType::Unassigned;
+                e.targetChannelId.clear();
+                e.targetSlotId.clear();
+                e.targetParamIndex = -1;
+                e.targetParamName.clear();
+            }
+        }
+    }
+
     auto oldRuntime = getRuntimeSnapshot();
     auto newRuntime = std::make_shared<ActiveRuntime>();
     std::shared_ptr<ChannelStrip> removedStrip;
@@ -1233,19 +686,100 @@ bool AudioEngine::removeInputChannel(const juce::String& channelId)
         }
     }
 
-    {
-        const juce::ScopedLock audioLock(deviceManager.getAudioCallbackLock());
-        const juce::SpinLock::ScopedLockType sl(runtimeSwapLock);
-        activeRuntime = newRuntime;
-    }
+    swapRuntime(std::move(newRuntime), false, false);
 
     if (removedStrip)
         removedStrip->releaseResources();
+
+    syncDerivedSlotRoles(true);
 
     if (onRigStructureChanged)
         onRigStructureChanged();
 
     return true;
+}
+
+void AudioEngine::syncDerivedSlotRoles(bool applyTransitionsToLiveSlots)
+{
+    const auto pedals = getFcbPedalsSnapshot();
+    const auto exps = getExpressionPedalsSnapshot();
+    auto runtime = getRuntimeSnapshot();
+
+    for (auto& chCfg : activeConfig.channels)
+    {
+        std::shared_ptr<ChannelStrip> liveCh;
+        if (runtime)
+        {
+            for (const auto& c : runtime->channels)
+                if (c && c->getId() == chCfg.id) { liveCh = c; break; }
+        }
+
+        for (auto& slotCfg : chCfg.fxChain)
+        {
+            bool hasButtonControl = false;
+            bool hasExpInputControl = false;
+            bool hasExpOutputControl = false;
+            CutoffMode derivedCutoff = CutoffMode::InputGateTails;
+            bool derivedResetOnGate = true;
+
+            for (const auto& p : pedals)
+            {
+                const bool chMatch = p.targetChannelId.isEmpty() || p.targetChannelId == chCfg.id;
+                if (p.action == PedalActionType::ToggleFxSlot && p.targetSlotId == slotCfg.id && chMatch)
+                {
+                    if (!hasButtonControl)
+                    {
+                        derivedCutoff = p.releaseCutoffMode;
+                        derivedResetOnGate = p.resetTailsOnGateClose;
+                    }
+                    hasButtonControl = true;
+                }
+            }
+
+            for (const auto& e : exps)
+            {
+                const bool chMatch = e.targetChannelId.isEmpty() || e.targetChannelId == chCfg.id;
+                if (e.targetSlotId == slotCfg.id && chMatch)
+                {
+                    if (e.targetType == ExpressionTargetType::SlotSendGain)
+                        hasExpInputControl = true;
+                    else if (e.targetType == ExpressionTargetType::SlotWetGain)
+                        hasExpOutputControl = true;
+                }
+            }
+
+            const bool prevAlwaysOn = slotCfg.alwaysOnUtility;
+            const bool derivedAlwaysOn = (!hasButtonControl && !hasExpInputControl && !hasExpOutputControl);
+
+            slotCfg.alwaysOnUtility = derivedAlwaysOn;
+            slotCfg.cutoffMode = derivedCutoff;
+            slotCfg.resetTailsOnGateClose = derivedResetOnGate;
+
+            if (auto liveSlot = liveCh ? liveCh->findSlotById(slotCfg.id) : nullptr)
+            {
+                liveSlot->getMutableConfig().alwaysOnUtility = derivedAlwaysOn;
+                liveSlot->getMutableConfig().cutoffMode = derivedCutoff;
+                liveSlot->getMutableConfig().resetTailsOnGateClose = derivedResetOnGate;
+                liveSlot->setAlwaysOnUtility(derivedAlwaysOn);
+                liveSlot->setCutoffMode(derivedCutoff);
+                liveSlot->setResetTailsOnGateClose(derivedResetOnGate);
+
+                if (applyTransitionsToLiveSlots)
+                {
+                    if (hasExpOutputControl && !hasButtonControl && !hasExpInputControl)
+                    {
+                        // Output-volume-only expression control: keep input open so treadle directly gates output
+                        liveSlot->setSendGain(1.0f, CutoffMode::InputGateTails, false, 0.0f);
+                    }
+                    else if (prevAlwaysOn && !derivedAlwaysOn)
+                    {
+                        // Newly controlled by a pedal/input-expression: start cleanly OFF waiting for trigger
+                        liveSlot->setEnabled(false, derivedCutoff, derivedResetOnGate, 0.0f);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void AudioEngine::syncConfigParametersToRuntime()
@@ -1266,6 +800,11 @@ void AudioEngine::syncConfigParametersToRuntime()
                 liveCh->getMutableConfig().outputChannelLeft = chCfg.outputChannelLeft;
                 liveCh->getMutableConfig().outputChannelRight = chCfg.outputChannelRight;
                 liveCh->getMutableConfig().feedTuner = chCfg.feedTuner;
+
+                // Push all audio-thread-read routing & DSP parameters atomically
+                liveCh->setInputChannels(chCfg.inputChannelLeft, chCfg.inputChannelRight);
+                liveCh->setOutputChannels(chCfg.outputChannelLeft, chCfg.outputChannelRight);
+                liveCh->setFeedTuner(chCfg.feedTuner);
                 liveCh->setRemoveDryPolarityFlip(chCfg.removeDryPolarityFlip);
                 liveCh->setWetMasterGain(chCfg.wetMasterGain);
                 liveCh->setHpfEnabled(chCfg.hpfEnabled);
@@ -1279,10 +818,10 @@ void AudioEngine::syncConfigParametersToRuntime()
                         liveSlot->getMutableConfig().displayName = slotCfg.displayName;
                         liveSlot->getMutableConfig().delaySync = slotCfg.delaySync;
                         liveSlot->getMutableConfig().alwaysOnUtility = slotCfg.alwaysOnUtility;
+                        liveSlot->setDelaySyncConfig(slotCfg.delaySync);
                         liveSlot->setAlwaysOnUtility(slotCfg.alwaysOnUtility);
                         liveSlot->setCutoffMode(slotCfg.cutoffMode);
                         liveSlot->setResetTailsOnGateClose(slotCfg.resetTailsOnGateClose);
-                        liveSlot->setWetExtractionMode(slotCfg.wetMode);
                         liveSlot->setWetGain(slotCfg.wetGain);
                         liveSlot->applyDelaySyncForBpm(tempoClock.getBpm());
                     }
@@ -1555,7 +1094,11 @@ PedalVisualState AudioEngine::getPedalVisualState(int pedalIndex0to9) const
         return st;
 
     const size_t idx = static_cast<size_t>(pedalIndex0to9);
-    const auto& p = activeConfig.fcbPedals[idx];
+    FcbPedalConfig p;
+    {
+        const juce::SpinLock::ScopedLockType sl(midiConfigLock);
+        p = activeConfig.fcbPedals[idx];
+    }
 
     if (p.action == PedalActionType::TapTempo)
     {
@@ -1676,9 +1219,12 @@ void AudioEngine::setFcbPedalConfig(int index0to9, const FcbPedalConfig& cfg)
 {
     if (index0to9 < 0 || index0to9 >= 10)
         return;
-    const juce::SpinLock::ScopedLockType sl(midiConfigLock);
-    activeConfig.fcbPedals[static_cast<size_t>(index0to9)] = cfg;
-    activeConfig.fcbPedals[static_cast<size_t>(index0to9)].pedalNumber = index0to9 + 1;
+    {
+        const juce::SpinLock::ScopedLockType sl(midiConfigLock);
+        activeConfig.fcbPedals[static_cast<size_t>(index0to9)] = cfg;
+        activeConfig.fcbPedals[static_cast<size_t>(index0to9)].pedalNumber = index0to9 + 1;
+    }
+    syncDerivedSlotRoles(true);
 }
 
 void AudioEngine::setExpressionPedalConfig(int index0to1, const ExpressionPedalConfig& cfg)
@@ -1712,6 +1258,8 @@ void AudioEngine::setExpressionPedalConfig(int index0to1, const ExpressionPedalC
         if (auto slot = findLiveSlot(cfg.targetChannelId, cfg.targetSlotId))
             slot->setWetZeroReset(cfg.targetType == ExpressionTargetType::SlotWetGain && cfg.resetTailsOnGateClose);
     }
+
+    syncDerivedSlotRoles(true);
 }
 
 void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
@@ -1721,6 +1269,10 @@ void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
 
     currentSampleRate.store(sr, std::memory_order_relaxed);
     currentBlockSize.store(bs, std::memory_order_relaxed);
+
+    const size_t requiredScratch = static_cast<size_t>(std::max(4096, bs * 4));
+    if (tunerAccumScratch.size() < requiredScratch)
+        tunerAccumScratch.assign(requiredScratch, 0.0f);
 
     tempoClock.prepare(sr);
     tunerEngine.prepare(sr);
@@ -1753,21 +1305,27 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
             juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
     }
 
+    // Grab runtime snapshot: under CoreAudio, swapRuntime() holds audioCallbackLock so tryLock is
+    // uncontended and activeRuntime always outlives this callback (zero audio-thread deallocation);
+    // under direct synthetic test threads, the shared_ptr still guarantees full memory safety.
     std::shared_ptr<ActiveRuntime> runtime;
     {
         const juce::SpinLock::ScopedTryLockType tryLock(runtimeSwapLock);
         if (!tryLock.isLocked())
         {
-            // Rig swap in progress (brief silence during Set load — completely glitch-free!)
             tempoClock.advanceSamples(numSamples);
             return;
         }
         runtime = activeRuntime;
     }
-
     const bool auditionDry = globalAuditionDry.load(std::memory_order_relaxed);
 
-    if (runtime)
+    float* const tunerBuf = (numSamples > 0 && numSamples <= static_cast<int>(tunerAccumScratch.size()))
+        ? tunerAccumScratch.data()
+        : nullptr;
+    bool tunerHasData = false;
+
+    if (runtime != nullptr)
     {
         for (auto& strip : runtime->channels)
         {
@@ -1777,10 +1335,15 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
                                     outputChannelData, numOutputChannels,
                                     numSamples,
                                     auditionDry,
-                                    &tunerEngine);
+                                    tunerBuf,
+                                    &tunerHasData);
             }
         }
     }
+
+    // Push summed raw mono audio to the Stage Tuner once per block (safe for multi-channel rigs)
+    if (tunerHasData && tunerBuf != nullptr)
+        tunerEngine.pushSamples(tunerBuf, numSamples);
 
     // Smooth brief fade-in right after a Set swap to eliminate any pop
     int fadeRem = postSwapFadeSamples.load(std::memory_order_relaxed);

@@ -16,8 +16,8 @@ FxSlotNode::FxSlotNode(FxSlotConfig cfg, std::unique_ptr<juce::AudioProcessor> p
     defaultResetOnGateClose.store(config.resetTailsOnGateClose, std::memory_order_relaxed);
     activeCutoffMode.store(static_cast<int>(config.cutoffMode), std::memory_order_relaxed);
     activeResetOnGateClose.store(config.resetTailsOnGateClose, std::memory_order_relaxed);
-    wetModeAtomic.store(static_cast<int>(config.wetMode), std::memory_order_relaxed);
     wetGainAtomic.store(config.wetGain, std::memory_order_relaxed);
+    setDelaySyncConfig(config.delaySync);
 }
 
 void FxSlotNode::prepareToPlay(double sampleRate, int maxBlockSize, juce::AudioPlayHead* playHead)
@@ -25,33 +25,40 @@ void FxSlotNode::prepareToPlay(double sampleRate, int maxBlockSize, juce::AudioP
     currentSampleRate = sampleRate > 8000.0 ? sampleRate : 48000.0;
     maxBlockSamples = std::max(64, maxBlockSize);
 
-    workBuffer.setSize(2, maxBlockSamples, false, true, true);
-
-    // Pre-allocate generous PDC ring buffer (up to 1 second of latency compensation) so we never allocate on audio thread
-    dryDelayCapacity = std::max(maxBlockSamples * 4, static_cast<int>(currentSampleRate));
-    dryDelayLine.setSize(2, dryDelayCapacity, false, true, true);
-    dryDelayWritePos = 0;
-
     const float startSend = sendGainAtomic.load(std::memory_order_relaxed);
     const float startWet = wetGainAtomic.load(std::memory_order_relaxed);
     const bool startActive = (startSend > kGainMuteEps);
+    const auto startCutoff = getCutoffMode();
+
     lastSendActiveAudio = startActive;
     lastTargetSendAudio = startSend;
     lastTargetWetAudio = startWet;
-    lastWetGateClosedResetAudio = false;
-    pendingFlushAudio = false;
-    pendingWetFlushAudio = false;
-    pendingCutSendWhenGateClosedAudio = false;
-    pendingRetriggerAfterDipAudio = false;
-    pendingStartAfterFlushSilenceAudio = false;
-    pendingRetriggerFadeInMsAudio = 0.0f;
-    pendingRetriggerTargetSendAudio = 1.0f;
-    flushedCleanIdleAudio = !startActive && (getCutoffMode() == CutoffMode::HardCutoffFlush) && getResetTailsOnGateClose();
-    wetFlushedCleanIdleAudio = false;
+    cutSendAtGateZero = false;
+    resetAtGateZero = false;
+    retriggerAfterFlush = false;
+    retriggerFadeInMs = 0.0f;
+    retriggerTargetSend = 1.0f;
+    wetFlushState = WetFlushState::Active;
     flushSilenceBlocksRemaining = 0;
 
-    sendGainRamp.setImmediate(startSend);
-    outputGateRamp.setImmediate(startActive ? 1.0f : (getCutoffMode() == CutoffMode::HardCutoffFlush ? 0.0f : 1.0f));
+    if (startActive)
+    {
+        gateState = GateState::Open;
+        sendGainRamp.setImmediate(startSend);
+        outputGateRamp.setImmediate(1.0f);
+    }
+    else if (startCutoff == CutoffMode::HardCutoffFlush)
+    {
+        gateState = getResetTailsOnGateClose() ? GateState::IdleFlushed : GateState::ClosedSilent;
+        sendGainRamp.setImmediate(0.0f);
+        outputGateRamp.setImmediate(0.0f);
+    }
+    else
+    {
+        gateState = GateState::TailsRinging;
+        sendGainRamp.setImmediate(0.0f);
+        outputGateRamp.setImmediate(1.0f);
+    }
     wetGainRamp.setImmediate(startWet);
 
     if (processor != nullptr)
@@ -82,7 +89,6 @@ void FxSlotNode::prepareToPlay(double sampleRate, int maxBlockSize, juce::AudioP
     }
 
     workBuffer.setSize(workBufferChannels, maxBlockSamples, false, true, true);
-    additiveScratchBuffer.setSize(2, maxBlockSamples, false, true, true);
 }
 
 void FxSlotNode::releaseResources()
@@ -140,6 +146,16 @@ void FxSlotNode::killTailsNow() noexcept
     killPendingAtomic.store(true, std::memory_order_relaxed);
 }
 
+void FxSlotNode::setDelaySyncConfig(const DelaySyncConfig& cfg) noexcept
+{
+    delaySyncModeAtomic.store(static_cast<int>(cfg.mode), std::memory_order_relaxed);
+    delaySyncFractionAtomic.store(static_cast<int>(cfg.fraction), std::memory_order_relaxed);
+    delaySyncFixedMsAtomic.store(cfg.fixedMs, std::memory_order_relaxed);
+    delaySyncParamIndexAtomic.store(cfg.targetParamIndex, std::memory_order_relaxed);
+    delaySyncParamMinMsAtomic.store(cfg.paramMinMs, std::memory_order_relaxed);
+    delaySyncParamMaxMsAtomic.store(cfg.paramMaxMs, std::memory_order_relaxed);
+}
+
 void FxSlotNode::setPluginParameterNormalized(int paramIndex, float normalizedValue) noexcept
 {
     if (processor == nullptr || paramIndex < 0)
@@ -158,20 +174,24 @@ void FxSlotNode::applyDelaySyncForBpm(double bpm) noexcept
     if (processor == nullptr)
         return;
 
-    if (config.delaySync.mode != DelaySyncMode::BeatFractionParam &&
-        config.delaySync.mode != DelaySyncMode::FixedMsParam)
+    const auto mode = static_cast<DelaySyncMode>(delaySyncModeAtomic.load(std::memory_order_relaxed));
+    if (mode != DelaySyncMode::BeatFractionParam && mode != DelaySyncMode::FixedMsParam)
         return;
 
-    if (config.delaySync.targetParamIndex < 0)
+    const int paramIndex = delaySyncParamIndexAtomic.load(std::memory_order_relaxed);
+    if (paramIndex < 0)
         return;
 
-    const double targetMs = (config.delaySync.mode == DelaySyncMode::BeatFractionParam)
-        ? computeDelayMs(bpm, config.delaySync.fraction)
-        : config.delaySync.fixedMs;
+    const auto fraction = static_cast<BeatFraction>(delaySyncFractionAtomic.load(std::memory_order_relaxed));
+    const double targetMs = (mode == DelaySyncMode::BeatFractionParam)
+        ? computeDelayMs(bpm, fraction)
+        : delaySyncFixedMsAtomic.load(std::memory_order_relaxed);
 
-    const double range = std::max(1.0, config.delaySync.paramMaxMs - config.delaySync.paramMinMs);
-    const float norm = static_cast<float>(juce::jlimit(0.0, 1.0, (targetMs - config.delaySync.paramMinMs) / range));
-    setPluginParameterNormalized(config.delaySync.targetParamIndex, norm);
+    const double minMs = delaySyncParamMinMsAtomic.load(std::memory_order_relaxed);
+    const double maxMs = delaySyncParamMaxMsAtomic.load(std::memory_order_relaxed);
+    const double range = std::max(1.0, maxMs - minMs);
+    const float norm = static_cast<float>(juce::jlimit(0.0, 1.0, (targetMs - minMs) / range));
+    setPluginParameterNormalized(paramIndex, norm);
 }
 
 bool FxSlotNode::autoConfigureWetOnly()
@@ -238,37 +258,34 @@ void FxSlotNode::captureStateIntoConfig()
     config.alwaysOnUtility = isAlwaysOnUtility();
     config.cutoffMode = getCutoffMode();
     config.resetTailsOnGateClose = getResetTailsOnGateClose();
-    config.wetMode = getWetExtractionMode();
     config.wetGain = getWetGain();
 }
 
 void FxSlotNode::resetPluginStateAudioThread() noexcept
 {
-    if (processor != nullptr)
-    {
-        processor->reset();
+    if (processor == nullptr)
+        return;
+
+    processor->reset();
 
 #if JUCE_MAC && JUCE_PLUGINHOST_AU
-        // JUCE's AudioUnitPluginInstance does not override AudioProcessor::reset(), so we invoke
-        // CoreAudio's AudioUnitReset() directly on Global/Input/Output scopes to flush AU reverb/delay buffers!
-        if (auto* pluginInst = dynamic_cast<juce::AudioPluginInstance*>(processor.get()))
+    // JUCE's AudioUnitPluginInstance does not override AudioProcessor::reset(), so we invoke
+    // CoreAudio's AudioUnitReset() directly on Global/Input/Output scopes to flush AU reverb/delay buffers!
+    if (auto* pluginInst = dynamic_cast<juce::AudioPluginInstance*>(processor.get()))
+    {
+        if (auto* auClient = pluginInst->getAudioUnitClient())
         {
-            if (auto* auClient = pluginInst->getAudioUnitClient())
+            if (AudioUnit au = auClient->getAudioUnitHandle())
             {
-                if (AudioUnit au = auClient->getAudioUnitHandle())
-                {
-                    AudioUnitReset(au, kAudioUnitScope_Global, 0);
-                    for (int i = 0; i < processor->getBusCount(true); ++i)
-                        AudioUnitReset(au, kAudioUnitScope_Input, static_cast<UInt32>(i));
-                    for (int i = 0; i < processor->getBusCount(false); ++i)
-                        AudioUnitReset(au, kAudioUnitScope_Output, static_cast<UInt32>(i));
-                }
+                AudioUnitReset(au, kAudioUnitScope_Global, 0);
+                for (int i = 0; i < processor->getBusCount(true); ++i)
+                    AudioUnitReset(au, kAudioUnitScope_Input, static_cast<UInt32>(i));
+                for (int i = 0; i < processor->getBusCount(false); ++i)
+                    AudioUnitReset(au, kAudioUnitScope_Output, static_cast<UInt32>(i));
             }
         }
-#endif
     }
-
-    dryDelayLine.clear();
+#endif
 }
 
 void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
@@ -310,7 +327,7 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
         wetGainRamp.startRamp(targetWet, wetSamples, customWetRampMs > 8.0f);
     }
 
-    // --- Fast path for Always-On Utility Nodes (e.g., pre-FX Input EQ like FabFilter Pro-Q 3) ---
+    // --- Fast path for Always-On Utility Nodes (e.g., pre-FX Input EQ like FabFilter Pro-Q 3 / HPF) ---
     if (alwaysOnUtilityAtomic.load(std::memory_order_relaxed))
     {
         for (int ch = 0; ch < 2; ++ch)
@@ -355,29 +372,24 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
     const bool resetOnGateClose = activeResetOnGateClose.load(std::memory_order_relaxed);
     const bool killNow = killPendingAtomic.exchange(false, std::memory_order_relaxed);
 
+    // 1. Expression FX Gate (Wet Output) + Reset Tails state machine
     const bool wetGateClosedReset = (targetWet <= kGainMuteEps) && wetZeroResetAtomic.load(std::memory_order_relaxed);
-
-    // Track Expression FX Gate (Wet Output) + Reset Tails transitions
-    if (wetGateClosedReset != lastWetGateClosedResetAudio)
+    if (wetGateClosedReset)
     {
-        lastWetGateClosedResetAudio = wetGateClosedReset;
-        if (wetGateClosedReset)
+        if (wetFlushState == WetFlushState::Active)
+            wetFlushState = WetFlushState::ClosingForFlush;
+    }
+    else
+    {
+        if (wetFlushState == WetFlushState::ClosingForFlush)
         {
-            pendingWetFlushAudio = true;
-            wetFlushedCleanIdleAudio = false;
+            resetPluginStateAudioThread();
+            flushSilenceBlocksRemaining = 0;
         }
-        else
-        {
-            if (pendingWetFlushAudio)
-            {
-                resetPluginStateAudioThread();
-                pendingWetFlushAudio = false;
-                flushSilenceBlocksRemaining = 0;
-            }
-            wetFlushedCleanIdleAudio = false;
-        }
+        wetFlushState = WetFlushState::Active;
     }
 
+    // 2. Button / Send Gate state machine: handle new commands
     if (killNow)
     {
         lastSendActiveAudio = false;
@@ -386,215 +398,252 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
         pendingFadeOutMsAtomic.store(0.0f, std::memory_order_relaxed);
         // Tiny hardcoded 10 ms fade-out on output gate for zero-click ALL FX CUT, then cut send & flush plugin!
         outputGateRamp.startRamp(0.0f, allCutFadeSamples, true);
-        pendingCutSendWhenGateClosedAudio = true;
-        pendingRetriggerAfterDipAudio = false;
-        pendingStartAfterFlushSilenceAudio = false;
-        pendingFlushAudio = true;
-        flushedCleanIdleAudio = false;
+        cutSendAtGateZero = true;
+        resetAtGateZero = true;
+        retriggerAfterFlush = false;
+        gateState = GateState::ClosingGate;
     }
-    else
+    else if (wantSendActive != lastSendActiveAudio)
     {
-        if (wantSendActive != lastSendActiveAudio)
+        lastSendActiveAudio = wantSendActive;
+        lastTargetSendAudio = targetSend;
+
+        if (wantSendActive)
         {
-            lastSendActiveAudio = wantSendActive;
-            lastTargetSendAudio = targetSend;
-            if (wantSendActive)
+            const float fadeInMs = pendingFadeInMsAtomic.exchange(0.0f, std::memory_order_relaxed);
+            cutSendAtGateZero = false;
+
+            // If retriggering mid-fade-out (or over an active tail) with FX Gate + Reset Tails enabled:
+            // perform a tiny hardcoded 3 ms anti-click dip to 0.0 -> flush plugin -> restart fresh from 0.0!
+            const bool needAntiClickDipReset =
+                (mode == CutoffMode::HardCutoffFlush) && resetOnGateClose &&
+                (gateState != GateState::IdleFlushed) && (outputGateRamp.getCurrentValue() > 1e-4f);
+
+            if (needAntiClickDipReset)
             {
-                const float fadeInMs = pendingFadeInMsAtomic.exchange(0.0f, std::memory_order_relaxed);
-                pendingCutSendWhenGateClosedAudio = false;
-
-                // If retriggering mid-fade-out (or over an active tail) with FX Gate + Reset Tails enabled:
-                // perform a tiny hardcoded 3 ms anti-click dip to 0.0 -> flush plugin -> restart fresh from 0.0!
-                const bool needAntiClickDipReset =
-                    (mode == CutoffMode::HardCutoffFlush) && resetOnGateClose &&
-                    !flushedCleanIdleAudio && (outputGateRamp.getCurrentValue() > 1e-4f);
-
-                if (needAntiClickDipReset)
-                {
-                    outputGateRamp.startRamp(0.0f, antiClickDipSamples, false);
-                    pendingFlushAudio = false;
-                    pendingRetriggerAfterDipAudio = true;
-                    pendingStartAfterFlushSilenceAudio = false;
-                    pendingRetriggerFadeInMsAudio = fadeInMs;
-                    pendingRetriggerTargetSendAudio = targetSend;
-                }
-                else
-                {
-                    pendingRetriggerAfterDipAudio = false;
-                    pendingStartAfterFlushSilenceAudio = false;
-                    if (pendingFlushAudio)
-                    {
-                        resetPluginStateAudioThread();
-                        pendingFlushAudio = false;
-                        flushSilenceBlocksRemaining = 0;
-                    }
-                    flushedCleanIdleAudio = false;
-
-                    const int fullFadeInSamples = (fadeInMs > 5.0f)
-                        ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(fadeInMs) * 0.001))
-                        : 0;
-
-                    if (mode == CutoffMode::HardCutoffFlush && fullFadeInSamples > 0)
-                    {
-                        // FX Gate + Exponential Fade-In: open input quickly, bloom wet output exponentially
-                        // (if reversing mid-fade-out with Reset OFF, scale remaining duration proportionally!)
-                        const float curU = resetOnGateClose ? 0.0f : inverseExpressionGainProgress(outputGateRamp.getCurrentValue(), 1.0f);
-                        const int remSamples = std::max(fastOutRampSamples, static_cast<int>(std::round((1.0f - curU) * static_cast<float>(fullFadeInSamples))));
-                        sendGainRamp.startRamp(targetSend, fastSendRampSamples, false);
-                        outputGateRamp.startRamp(1.0f, remSamples, true);
-                    }
-                    else if (fullFadeInSamples > 0)
-                    {
-                        // FX Send + Exponential Fade-In: swell input send exponentially from current level
-                        const float curU = inverseExpressionGainProgress(sendGainRamp.getCurrentValue(), targetSend);
-                        const int remSamples = std::max(fastSendRampSamples, static_cast<int>(std::round((1.0f - curU) * static_cast<float>(fullFadeInSamples))));
-                        sendGainRamp.startRamp(targetSend, remSamples, true);
-                        outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
-                    }
-                    else
-                    {
-                        sendGainRamp.startRamp(targetSend, fastSendRampSamples, false);
-                        outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
-                    }
-                }
+                outputGateRamp.startRamp(0.0f, antiClickDipSamples, false);
+                resetAtGateZero = false;
+                retriggerAfterFlush = false;
+                retriggerFadeInMs = fadeInMs;
+                retriggerTargetSend = targetSend;
+                gateState = GateState::RetriggerDip;
             }
             else
             {
-                pendingFadeInMsAtomic.store(0.0f, std::memory_order_relaxed);
-                const float fadeOutMs = pendingFadeOutMsAtomic.exchange(0.0f, std::memory_order_relaxed);
-                const bool wasWaitingForPostResetStart = pendingStartAfterFlushSilenceAudio;
-                pendingRetriggerAfterDipAudio = false;
-                pendingStartAfterFlushSilenceAudio = false;
-
-                if (wasWaitingForPostResetStart)
+                if (gateState == GateState::ClosingGate && resetAtGateZero)
                 {
-                    // Button was released during the 1-block post-reset silence: already clean and silent!
-                    sendGainRamp.setImmediate(0.0f);
-                    outputGateRamp.setImmediate(0.0f);
-                    pendingCutSendWhenGateClosedAudio = false;
-                    pendingFlushAudio = false;
-                    flushedCleanIdleAudio = true;
+                    resetPluginStateAudioThread();
+                    flushSilenceBlocksRemaining = 0;
+                }
+                else if (gateState == GateState::FlushingSilence && !retriggerAfterFlush)
+                {
+                    flushSilenceBlocksRemaining = 0;
+                }
+
+                resetAtGateZero = false;
+                retriggerAfterFlush = false;
+                gateState = GateState::Open;
+
+                const int fullFadeInSamples = (fadeInMs > 5.0f)
+                    ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(fadeInMs) * 0.001))
+                    : 0;
+
+                if (mode == CutoffMode::HardCutoffFlush && fullFadeInSamples > 0)
+                {
+                    // FX Gate + Exponential Fade-In: open input quickly, bloom wet output exponentially
+                    // (if reversing mid-fade-out with Reset OFF, scale remaining duration proportionally!)
+                    const float curU = resetOnGateClose ? 0.0f : inverseExpressionGainProgress(outputGateRamp.getCurrentValue(), 1.0f);
+                    const int remSamples = std::max(fastOutRampSamples, static_cast<int>(std::round((1.0f - curU) * static_cast<float>(fullFadeInSamples))));
+                    sendGainRamp.startRamp(targetSend, fastSendRampSamples, false);
+                    outputGateRamp.startRamp(1.0f, remSamples, true);
+                }
+                else if (fullFadeInSamples > 0)
+                {
+                    // FX Send + Exponential Fade-In: swell input send exponentially from current level
+                    const float curU = inverseExpressionGainProgress(sendGainRamp.getCurrentValue(), targetSend);
+                    const int remSamples = std::max(fastSendRampSamples, static_cast<int>(std::round((1.0f - curU) * static_cast<float>(fullFadeInSamples))));
+                    sendGainRamp.startRamp(targetSend, remSamples, true);
+                    outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
                 }
                 else
                 {
-                    const int fullFadeOutSamples = (fadeOutMs > 5.0f)
-                        ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(fadeOutMs) * 0.001))
-                        : 0;
-
-                    if (mode == CutoffMode::HardCutoffFlush)
-                    {
-                        if (fullFadeOutSamples > 0)
-                        {
-                            // FX Gate + Exponential Fade-Out: keep send open while wet output fades exponentially to 0,
-                            // then cut send cleanly once output reaches 0 (supports pitch/octave as well as reverb/delay!)
-                            const float curU = inverseExpressionGainProgress(outputGateRamp.getCurrentValue(), 1.0f);
-                            const int remSamples = std::max(fastOutRampSamples, static_cast<int>(std::round(curU * static_cast<float>(fullFadeOutSamples))));
-                            outputGateRamp.startRamp(0.0f, remSamples, true);
-                            pendingCutSendWhenGateClosedAudio = true;
-                        }
-                        else
-                        {
-                            sendGainRamp.startRamp(0.0f, fastSendRampSamples, false);
-                            outputGateRamp.startRamp(0.0f, fastOutRampSamples, false);
-                            pendingCutSendWhenGateClosedAudio = false;
-                        }
-                        pendingFlushAudio = resetOnGateClose;
-                        flushedCleanIdleAudio = false;
-                    }
-                    else
-                    {
-                        outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
-                        if (fullFadeOutSamples > 0)
-                        {
-                            // FX Send + Exponential Fade-Out: smoothly pull trumpet out of send while tails ring out
-                            const float curU = inverseExpressionGainProgress(sendGainRamp.getCurrentValue(), 1.0f);
-                            const int remSamples = std::max(fastSendRampSamples, static_cast<int>(std::round(curU * static_cast<float>(fullFadeOutSamples))));
-                            sendGainRamp.startRamp(0.0f, remSamples, true);
-                        }
-                        else
-                        {
-                            sendGainRamp.startRamp(0.0f, fastSendRampSamples, false);
-                        }
-                        pendingCutSendWhenGateClosedAudio = false;
-                        pendingFlushAudio = false;
-                        flushedCleanIdleAudio = false;
-                    }
+                    sendGainRamp.startRamp(targetSend, fastSendRampSamples, false);
+                    outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
                 }
             }
         }
-        else if (std::abs(targetSend - lastTargetSendAudio) > 1e-6f)
+        else
         {
-            lastTargetSendAudio = targetSend;
-            if (!pendingRetriggerAfterDipAudio && !pendingStartAfterFlushSilenceAudio)
+            pendingFadeInMsAtomic.store(0.0f, std::memory_order_relaxed);
+            const float fadeOutMs = pendingFadeOutMsAtomic.exchange(0.0f, std::memory_order_relaxed);
+            const bool wasWaitingForPostResetStart = (gateState == GateState::FlushingSilence && retriggerAfterFlush);
+            retriggerAfterFlush = false;
+
+            if (wasWaitingForPostResetStart)
             {
-                const float catchMs = pendingFadeInMsAtomic.exchange(0.0f, std::memory_order_relaxed);
-                const int rampSmp = (catchMs > 5.0f)
-                    ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(catchMs) * 0.001))
-                    : fastSendRampSamples;
-                sendGainRamp.startRamp(targetSend, rampSmp, catchMs > 5.0f);
+                // Button was released during the 1-block post-reset silence: already clean and silent!
+                sendGainRamp.setImmediate(0.0f);
+                outputGateRamp.setImmediate(0.0f);
+                cutSendAtGateZero = false;
+                resetAtGateZero = false;
+                gateState = (flushSilenceBlocksRemaining == 0) ? GateState::IdleFlushed : GateState::FlushingSilence;
+            }
+            else
+            {
+                const int fullFadeOutSamples = (fadeOutMs > 5.0f)
+                    ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(fadeOutMs) * 0.001))
+                    : 0;
+
+                if (mode == CutoffMode::HardCutoffFlush)
+                {
+                    if (fullFadeOutSamples > 0)
+                    {
+                        // FX Gate + Exponential Fade-Out: keep send open while wet output fades exponentially to 0,
+                        // then cut send cleanly once output reaches 0 (supports pitch/octave as well as reverb/delay!)
+                        const float curU = inverseExpressionGainProgress(outputGateRamp.getCurrentValue(), 1.0f);
+                        const int remSamples = std::max(fastOutRampSamples, static_cast<int>(std::round(curU * static_cast<float>(fullFadeOutSamples))));
+                        outputGateRamp.startRamp(0.0f, remSamples, true);
+                        cutSendAtGateZero = true;
+                    }
+                    else
+                    {
+                        sendGainRamp.startRamp(0.0f, fastSendRampSamples, false);
+                        outputGateRamp.startRamp(0.0f, fastOutRampSamples, false);
+                        cutSendAtGateZero = false;
+                    }
+                    resetAtGateZero = resetOnGateClose;
+                    gateState = GateState::ClosingGate;
+                }
+                else
+                {
+                    outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
+                    if (fullFadeOutSamples > 0)
+                    {
+                        // FX Send + Exponential Fade-Out: smoothly pull input out of send while tails ring out
+                        const float curU = inverseExpressionGainProgress(sendGainRamp.getCurrentValue(), 1.0f);
+                        const int remSamples = std::max(fastSendRampSamples, static_cast<int>(std::round(curU * static_cast<float>(fullFadeOutSamples))));
+                        sendGainRamp.startRamp(0.0f, remSamples, true);
+                    }
+                    else
+                    {
+                        sendGainRamp.startRamp(0.0f, fastSendRampSamples, false);
+                    }
+                    cutSendAtGateZero = false;
+                    resetAtGateZero = false;
+                    gateState = GateState::TailsRinging;
+                }
             }
         }
     }
+    else if (std::abs(targetSend - lastTargetSendAudio) > 1e-6f)
+    {
+        lastTargetSendAudio = targetSend;
+        if (gateState == GateState::Open)
+        {
+            const float catchMs = pendingFadeInMsAtomic.exchange(0.0f, std::memory_order_relaxed);
+            const int rampSmp = (catchMs > 5.0f)
+                ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(catchMs) * 0.001))
+                : fastSendRampSamples;
+            sendGainRamp.startRamp(targetSend, rampSmp, catchMs > 5.0f);
+        }
+        else if (gateState == GateState::RetriggerDip || (gateState == GateState::FlushingSilence && retriggerAfterFlush))
+        {
+            retriggerTargetSend = targetSend;
+        }
+    }
 
-    // Complete Phase 1 -> Phase 2 of mid-fade-out retrigger: once 3 ms anti-click dip reaches 0.0, flush plugin!
-    if (pendingRetriggerAfterDipAudio && wantSendActive && !outputGateRamp.isSmoothing() && outputGateRamp.getCurrentValue() <= 1e-5f)
+    // 3. Advance GateState completion transitions
+    switch (gateState)
+    {
+        case GateState::RetriggerDip:
+            if (!outputGateRamp.isSmoothing() && outputGateRamp.getCurrentValue() <= 1e-5f)
+            {
+                resetPluginStateAudioThread();
+                flushSilenceBlocksRemaining = 1;
+                retriggerAfterFlush = true;
+                gateState = GateState::FlushingSilence;
+            }
+            break;
+
+        case GateState::ClosingGate:
+            if (!outputGateRamp.isSmoothing() && outputGateRamp.getCurrentValue() <= 1e-5f)
+            {
+                if (cutSendAtGateZero)
+                {
+                    sendGainRamp.setImmediate(0.0f);
+                    cutSendAtGateZero = false;
+                }
+                if (resetAtGateZero)
+                {
+                    resetPluginStateAudioThread();
+                    resetAtGateZero = false;
+                    retriggerAfterFlush = false;
+                    flushSilenceBlocksRemaining = std::max(flushSilenceBlocksRemaining, 2);
+                    gateState = GateState::FlushingSilence;
+                }
+                else
+                {
+                    gateState = GateState::ClosedSilent;
+                }
+            }
+            break;
+
+        case GateState::FlushingSilence:
+            if (flushSilenceBlocksRemaining == 0)
+            {
+                if (retriggerAfterFlush)
+                {
+                    retriggerAfterFlush = false;
+                    gateState = GateState::Open;
+                    sendGainRamp.setImmediate(0.0f);
+                    outputGateRamp.setImmediate(0.0f);
+                    sendGainRamp.startRamp(retriggerTargetSend, fastSendRampSamples, false);
+
+                    const int fadeSamples = (retriggerFadeInMs > 5.0f)
+                        ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(retriggerFadeInMs) * 0.001))
+                        : 0;
+                    if (fadeSamples > 0)
+                        outputGateRamp.startRamp(1.0f, fadeSamples, true);
+                    else
+                        outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
+                }
+                else
+                {
+                    gateState = GateState::IdleFlushed;
+                }
+            }
+            break;
+
+        case GateState::Open:
+        case GateState::TailsRinging:
+        case GateState::ClosedSilent:
+        case GateState::IdleFlushed:
+            break;
+    }
+
+    // Advance WetFlushState completion transitions
+    if (wetFlushState == WetFlushState::ClosingForFlush
+        && !wetGainRamp.isSmoothing()
+        && wetGainRamp.getCurrentValue() <= 1e-5f)
     {
         resetPluginStateAudioThread();
-        pendingRetriggerAfterDipAudio = false;
-        flushedCleanIdleAudio = false;
-        flushSilenceBlocksRemaining = 1;
-        pendingStartAfterFlushSilenceAudio = true;
+        flushSilenceBlocksRemaining = std::max(flushSilenceBlocksRemaining, 2);
+        wetFlushState = WetFlushState::FlushingSilence;
     }
-
-    // Complete Phase 3 of mid-fade-out retrigger: after the 1 silent flush block, launch fresh from 0.0!
-    if (pendingStartAfterFlushSilenceAudio && wantSendActive && flushSilenceBlocksRemaining == 0)
+    else if (wetFlushState == WetFlushState::FlushingSilence && flushSilenceBlocksRemaining == 0)
     {
-        pendingStartAfterFlushSilenceAudio = false;
-        sendGainRamp.setImmediate(0.0f);
-        outputGateRamp.setImmediate(0.0f);
-        sendGainRamp.startRamp(pendingRetriggerTargetSendAudio, fastSendRampSamples, false);
-
-        const int fadeSamples = (pendingRetriggerFadeInMsAudio > 5.0f)
-            ? static_cast<int>(std::round(currentSampleRate * static_cast<double>(pendingRetriggerFadeInMsAudio) * 0.001))
-            : 0;
-        if (fadeSamples > 0)
-            outputGateRamp.startRamp(1.0f, fadeSamples, true);
-        else
-            outputGateRamp.startRamp(1.0f, fastOutRampSamples, false);
+        wetFlushState = WetFlushState::IdleFlushed;
     }
 
-    // Once FX Gate fade-out reaches 0.0, cut send input cleanly (inaudible since outputGate == 0.0)
-    if (pendingCutSendWhenGateClosedAudio && !wantSendActive && !outputGateRamp.isSmoothing() && outputGateRamp.getCurrentValue() <= 1e-5f)
-    {
-        sendGainRamp.setImmediate(0.0f);
-        pendingCutSendWhenGateClosedAudio = false;
-    }
-
-    // Complete deferred flush once button output gate finishes fading to 0
-    if (pendingFlushAudio && !wantSendActive && !outputGateRamp.isSmoothing() && outputGateRamp.getCurrentValue() <= 1e-5f)
-    {
-        resetPluginStateAudioThread();
-        pendingFlushAudio = false;
-        flushedCleanIdleAudio = true;
-        flushSilenceBlocksRemaining = 2;
-    }
-
-    // Complete deferred flush once expression FX Gate finishes fading to 0 (when Reset Tails is enabled)
-    if (pendingWetFlushAudio && wetGateClosedReset && !wetGainRamp.isSmoothing() && wetGainRamp.getCurrentValue() <= 1e-5f)
-    {
-        resetPluginStateAudioThread();
-        pendingWetFlushAudio = false;
-        wetFlushedCleanIdleAudio = true;
-        flushSilenceBlocksRemaining = 2;
-    }
-
-    // Sleep cleanly ONLY when a reset/flush completed while closed; non-reset gates keep advancing tails silently
-    const bool buttonIdleClean = !wantSendActive && flushedCleanIdleAudio && !pendingFlushAudio &&
-                                 flushSilenceBlocksRemaining == 0 && !outputGateRamp.isSmoothing() &&
-                                 outputGateRamp.getCurrentValue() <= 1e-5f;
-    const bool wetIdleClean    = wetGateClosedReset && wetFlushedCleanIdleAudio && !pendingWetFlushAudio &&
-                                 flushSilenceBlocksRemaining == 0 && !wetGainRamp.isSmoothing() &&
-                                 wetGainRamp.getCurrentValue() <= 1e-5f;
+    // 4. Sleep cleanly (0% CPU) ONLY when a reset/flush completed while closed
+    const bool buttonIdleClean = (gateState == GateState::IdleFlushed)
+                                 && flushSilenceBlocksRemaining == 0
+                                 && !outputGateRamp.isSmoothing()
+                                 && outputGateRamp.getCurrentValue() <= 1e-5f;
+    const bool wetIdleClean    = (wetFlushState == WetFlushState::IdleFlushed)
+                                 && flushSilenceBlocksRemaining == 0
+                                 && !wetGainRamp.isSmoothing()
+                                 && wetGainRamp.getCurrentValue() <= 1e-5f;
     if (buttonIdleClean || wetIdleClean)
     {
         juce::FloatVectorOperations::clear(destL, n);
@@ -603,7 +652,7 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
         return;
     }
 
-    // 1. Copy inputSum into workBuffer ch 0-1 and clear sidechain channels (2+)
+    // 5. Prepare plugin input buffer (silence if flushing post-reset, else send-gated inputSum)
     if (flushSilenceBlocksRemaining > 0)
     {
         for (int ch = 0; ch < safeWorkCh; ++ch)
@@ -644,23 +693,7 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
         }
     }
 
-    // 2. If SubtractSlotDry mode, store gated input into PDC delay line BEFORE running plugin
-    const auto wetMode = static_cast<WetExtractionMode>(wetModeAtomic.load(std::memory_order_relaxed));
-    const int pluginLatency = std::clamp(processor->getLatencySamples(), 0, dryDelayCapacity - n - 1);
-    const int writeStart = dryDelayWritePos;
-
-    if (wetMode == WetExtractionMode::SubtractSlotDry)
-    {
-        for (int i = 0; i < n; ++i)
-        {
-            const int wp = (dryDelayWritePos + i) % dryDelayCapacity;
-            dryDelayLine.getWritePointer(0)[wp] = workBuffer.getReadPointer(0)[i];
-            dryDelayLine.getWritePointer(1)[wp] = workBuffer.getReadPointer(1)[i];
-        }
-        dryDelayWritePos = (dryDelayWritePos + n) % dryDelayCapacity;
-    }
-
-    // 3. Process plugin
+    // 6. Process plugin
     juce::AudioBuffer<float> procView(workBuffer.getArrayOfWritePointers(), safeWorkCh, n);
     emptyMidi.clear();
     processor->processBlock(procView, emptyMidi);
@@ -674,21 +707,7 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
         return;
     }
 
-    // 4. Optional per-slot polarity-flipped dry subtraction
-    if (wetMode == WetExtractionMode::SubtractSlotDry)
-    {
-        for (int i = 0; i < n; ++i)
-        {
-            int rp = writeStart + i - pluginLatency;
-            if (rp < 0)
-                rp += dryDelayCapacity;
-            rp %= dryDelayCapacity;
-            workBuffer.getWritePointer(0)[i] -= dryDelayLine.getReadPointer(0)[rp];
-            workBuffer.getWritePointer(1)[i] -= dryDelayLine.getReadPointer(1)[rp];
-        }
-    }
-
-    // 5. Apply smooth output gate * wet gain, measure peak, and write pure wet into outputDest
+    // 7. Apply smooth output gate * wet gain, measure peak, and write pure wet into outputDest
     float peak = 0.0f;
     const auto* wetL = workBuffer.getReadPointer(0);
     const auto* wetR = workBuffer.getReadPointer(1);
@@ -709,15 +728,6 @@ void FxSlotNode::processGraph(const juce::AudioBuffer<float>& inputSum,
     const float prevPeak = wetPeakAtomic.load(std::memory_order_relaxed);
     const float smoothedPeak = (peak > prevPeak) ? peak : (prevPeak * 0.88f + peak * 0.12f);
     wetPeakAtomic.store(smoothedPeak, std::memory_order_relaxed);
-}
-
-void FxSlotNode::processAdditive(juce::AudioBuffer<float>& seriesBus, int numSamples) noexcept
-{
-    const int n = std::min(numSamples, maxBlockSamples);
-    processGraph(seriesBus, additiveScratchBuffer, n);
-    juce::FloatVectorOperations::add(seriesBus.getWritePointer(0), additiveScratchBuffer.getReadPointer(0), n);
-    if (seriesBus.getNumChannels() > 1)
-        juce::FloatVectorOperations::add(seriesBus.getWritePointer(1), additiveScratchBuffer.getReadPointer(1), n);
 }
 
 } // namespace brassboard

@@ -60,6 +60,8 @@ MainComponent::MainComponent()
         const bool on = auditionDryBtn.getToggleState();
         audioEngine.setGlobalAuditionDry(on);
         auditionDryBtn.setColour(juce::TextButton::buttonOnColourId, theme::accentAmber.withAlpha(0.32f));
+        if (!isPerformanceMode)
+            editView.rebuildAll();
     };
     addAndMakeVisible(auditionDryBtn);
 
@@ -93,8 +95,8 @@ MainComponent::MainComponent()
     // Views
     performanceView.onRequestEditPedal = [this](int itemIdx)
     {
-        setViewMode(false);
         editView.selectFcbItem(itemIdx);
+        setViewMode(false);
     };
     editView.onRequestPerformanceMode = [this]()
     {
@@ -103,10 +105,17 @@ MainComponent::MainComponent()
     addAndMakeVisible(performanceView);
     addChildComponent(editView);
 
-    audioEngine.onRigStructureChanged = [this]()
     {
-        juce::MessageManager::callAsync([this]() { editView.rebuildAll(); });
-    };
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        audioEngine.onRigStructureChanged = [safeThis]()
+        {
+            juce::MessageManager::callAsync([safeThis]()
+            {
+                if (safeThis != nullptr)
+                    safeThis->editView.rebuildAll();
+            });
+        };
+    }
 
     // Start low-latency CoreAudio + initial plugin/set bootstrap
     audioEngine.initialiseAudio(true);
@@ -119,8 +128,10 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    audioEngine.onRigStructureChanged = nullptr;
     midiRouter.onTemplateChanged = nullptr;
     stopTimer();
+    editView.clearEmbeddedPluginEditor();
     pluginWindows.closeAllEditors();
     audioEngine.shutdownAudio();
     setLookAndFeel(nullptr);
@@ -207,6 +218,7 @@ void MainComponent::loadSelectedSetByIndex(int index)
     if (index < 0 || index >= static_cast<int>(savedSets.size()))
         return;
 
+    editView.clearEmbeddedPluginEditor();
     pluginWindows.closeAllEditors();
     RigSet nextSet;
     if (RigSerializer::loadSetFromFile(savedSets[static_cast<size_t>(index)].file, nextSet))
@@ -226,19 +238,20 @@ void MainComponent::promptSaveAs()
     aw->addTextEditor("name", audioEngine.getActiveRigSetConfig().name + " Copy", "Set Name:");
     aw->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
     aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-    aw->enterModalState(true, juce::ModalCallbackFunction::create([this, aw](int res)
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res)
     {
-        if (res == 1)
+        if (res == 1 && safeThis != nullptr)
         {
             const auto newName = aw->getTextEditorContents("name").trim();
             if (newName.isNotEmpty())
             {
-                auto snap = audioEngine.captureCurrentRigSet();
+                auto snap = safeThis->audioEngine.captureCurrentRigSet();
                 snap.id = juce::Uuid().toString();
                 snap.name = newName;
-                audioEngine.getMutableRigSetConfig().name = newName;
+                safeThis->audioEngine.getMutableRigSetConfig().name = newName;
                 RigSerializer::saveSetByName(snap);
-                refreshSavedSetDropdown(newName);
+                safeThis->refreshSavedSetDropdown(newName);
             }
         }
         delete aw;
@@ -252,22 +265,24 @@ void MainComponent::promptNewSet()
     aw->addButton("Starter (Pro-R + Timeless)", 2);
     aw->addButton("Empty Set", 1, juce::KeyPress(juce::KeyPress::returnKey));
     aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-    aw->enterModalState(true, juce::ModalCallbackFunction::create([this, aw](int res)
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw](int res)
     {
-        if (res == 1 || res == 2)
+        if ((res == 1 || res == 2) && safeThis != nullptr)
         {
             const auto newName = aw->getTextEditorContents("name").trim();
             if (newName.isNotEmpty())
             {
-                pluginWindows.closeAllEditors();
+                safeThis->editView.clearEmbeddedPluginEditor();
+                safeThis->pluginWindows.closeAllEditors();
                 RigSet set = (res == 2)
-                    ? RigSerializer::createTrumpetStarterSet(audioEngine)
+                    ? RigSerializer::createTrumpetStarterSet(safeThis->audioEngine)
                     : RigSet::createEmptyDefault(newName);
                 set.name = newName;
-                audioEngine.loadRigSet(set);
-                RigSerializer::saveSetByName(audioEngine.captureCurrentRigSet());
-                refreshSavedSetDropdown(newName);
-                editView.rebuildAll();
+                safeThis->audioEngine.loadRigSet(set);
+                RigSerializer::saveSetByName(safeThis->audioEngine.captureCurrentRigSet());
+                safeThis->refreshSavedSetDropdown(newName);
+                safeThis->editView.rebuildAll();
             }
         }
         delete aw;
@@ -295,7 +310,9 @@ void MainComponent::setViewMode(bool performance)
 
     performanceView.setVisible(performance);
     editView.setVisible(!performance);
-    if (!performance)
+    if (performance)
+        editView.clearEmbeddedPluginEditor();
+    else
         editView.rebuildAll();
 
     resized();

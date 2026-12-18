@@ -6,14 +6,6 @@ namespace brassboard {
 
 namespace {
 
-juce::String sanitizeTemplateFileName(const juce::String& name)
-{
-    auto safe = juce::File::createLegalFileName(name.trim());
-    if (safe.isEmpty())
-        safe = "FCB 1";
-    return safe;
-}
-
 bool parseTypeToken(const juce::String& token, MidiTriggerType& outType)
 {
     const auto t = token.trim().toLowerCase();
@@ -91,14 +83,6 @@ juce::String MidiBoardTemplate::toText() const
         out << c.name << " = " << typeToToken(c.type) << ", " << chStr << ", " << juce::String(c.number) << "\n";
     }
     return out;
-}
-
-juce::String MidiBoardTemplate::toCompactSummary() const
-{
-    juce::StringArray parts;
-    for (const auto& c : controls)
-        parts.add(c.name + ": " + c.toMidiDetailString());
-    return parts.joinIntoString("  |  ");
 }
 
 bool MidiBoardTemplate::parseFromText(const juce::String& templateName,
@@ -278,7 +262,7 @@ std::vector<MidiBoardTemplate> MidiTemplateManager::loadAllTemplates()
 
 bool MidiTemplateManager::saveTemplate(const MidiBoardTemplate& tpl)
 {
-    const auto file = getTemplatesDirectory().getChildFile(sanitizeTemplateFileName(tpl.name) + ".txt");
+    const auto file = getTemplatesDirectory().getChildFile(sanitizeLegalFileName(tpl.name, "FCB 1") + ".txt");
     return file.replaceWithText(tpl.toText());
 }
 
@@ -290,7 +274,7 @@ bool MidiTemplateManager::saveTemplateText(const juce::String& name,
     if (!MidiBoardTemplate::parseFromText(name, rawText, parsed, outError))
         return false;
 
-    const auto file = getTemplatesDirectory().getChildFile(sanitizeTemplateFileName(name) + ".txt");
+    const auto file = getTemplatesDirectory().getChildFile(sanitizeLegalFileName(name, "FCB 1") + ".txt");
     if (!file.replaceWithText(rawText))
     {
         if (outError)
@@ -304,7 +288,7 @@ bool MidiTemplateManager::deleteTemplateByName(const juce::String& name)
 {
     if (name.equalsIgnoreCase("FCB 1"))
         return false; // Always preserve built-in FCB 1 default template
-    const auto file = getTemplatesDirectory().getChildFile(sanitizeTemplateFileName(name) + ".txt");
+    const auto file = getTemplatesDirectory().getChildFile(sanitizeLegalFileName(name, "FCB 1") + ".txt");
     return file.existsAsFile() && file.deleteFile();
 }
 

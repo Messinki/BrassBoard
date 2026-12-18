@@ -52,10 +52,11 @@ void MidiRouter::reloadTemplates()
         }
     }
 
+    auto chosenPtr = std::make_shared<const MidiBoardTemplate>(std::move(chosen));
     {
         const juce::SpinLock::ScopedLockType sl(templateLock);
         templates = std::move(loaded);
-        activeTemplate = chosen;
+        activeTemplatePtr = std::move(chosenPtr);
     }
 
     if (onTemplateChanged)
@@ -71,10 +72,17 @@ std::vector<MidiBoardTemplate> MidiRouter::getAvailableTemplates() const
     return templates;
 }
 
-MidiBoardTemplate MidiRouter::getActiveTemplate() const
+std::shared_ptr<const MidiBoardTemplate> MidiRouter::getActiveTemplateSnapshot() const
 {
     const juce::SpinLock::ScopedLockType sl(templateLock);
-    return activeTemplate;
+    return activeTemplatePtr;
+}
+
+MidiBoardTemplate MidiRouter::getActiveTemplate() const
+{
+    if (auto snap = getActiveTemplateSnapshot())
+        return *snap;
+    return MidiBoardTemplate::createFcb1Default();
 }
 
 bool MidiRouter::setActiveTemplateByName(const juce::String& name)
@@ -86,7 +94,7 @@ bool MidiRouter::setActiveTemplateByName(const juce::String& name)
         {
             if (tpl.name.equalsIgnoreCase(name.trim()))
             {
-                activeTemplate = tpl;
+                activeTemplatePtr = std::make_shared<const MidiBoardTemplate>(tpl);
                 found = true;
                 break;
             }
@@ -108,33 +116,10 @@ bool MidiRouter::setActiveTemplateByName(const juce::String& name)
 
 void MidiRouter::setActiveTemplateForTesting(const MidiBoardTemplate& tpl)
 {
+    auto ptr = std::make_shared<const MidiBoardTemplate>(tpl);
     const juce::SpinLock::ScopedLockType sl(templateLock);
-    activeTemplate = tpl;
+    activeTemplatePtr = std::move(ptr);
     templates = { tpl };
-}
-
-bool MidiRouter::resolveTrigger(const MidiTrigger& trig,
-                                MidiTriggerType& outType,
-                                int& outChannel,
-                                int& outNumber) const
-{
-    if (trig.type == MidiTriggerType::BoardTemplate)
-    {
-        const juce::SpinLock::ScopedLockType sl(templateLock);
-        if (const auto* ctrl = activeTemplate.findControlByName(trig.templateControl))
-        {
-            outType = ctrl->type;
-            outChannel = ctrl->midiChannel;
-            outNumber = ctrl->number;
-            return true;
-        }
-        return false;
-    }
-
-    outType = trig.type;
-    outChannel = trig.midiChannel;
-    outNumber = trig.number;
-    return true;
 }
 
 void MidiRouter::refreshDevices()
@@ -324,8 +309,9 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
 
     lastMidiTimeMs.store(juce::Time::getMillisecondCounterHiRes(), std::memory_order_relaxed);
 
-    // Snapshot active template & bank-folding mode once for monitor, MIDI learn, and trigger resolution
-    const auto tpl = getActiveTemplate();
+    // Zero-allocation shared_ptr snapshot of active template & bank-folding mode for this MIDI event
+    const auto tplPtr = getActiveTemplateSnapshot();
+    const auto& tpl = *tplPtr;
     const bool ignoreBanks = ignoreFcbBanks.load(std::memory_order_relaxed);
 
     // Update live MIDI monitor text (including active board template match if any!)
@@ -381,6 +367,25 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
     // Handle MIDI Learn capture first
     if (learningActive.load(std::memory_order_acquire))
     {
+        auto makeLearnedTrigger = [&](MidiTriggerType rawType, int rawNum) -> MidiTrigger
+        {
+            MidiTrigger trig;
+            if (const auto* match = tpl.findControlMatchingMidi(rawType, ch, rawNum))
+            {
+                trig.type = MidiTriggerType::BoardTemplate;
+                trig.templateControl = match->name;
+                trig.midiChannel = match->midiChannel;
+                trig.number = match->number;
+            }
+            else
+            {
+                trig.type = rawType;
+                trig.midiChannel = ch;
+                trig.number = rawNum;
+            }
+            return trig;
+        };
+
         MidiTrigger learned;
         bool captured = false;
 
@@ -388,19 +393,7 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
         {
             if (msg.isController())
             {
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::CC, ch, msg.getControllerNumber()))
-                {
-                    learned.type = MidiTriggerType::BoardTemplate;
-                    learned.templateControl = match->name;
-                    learned.midiChannel = match->midiChannel;
-                    learned.number = match->number;
-                }
-                else
-                {
-                    learned.type = MidiTriggerType::CC;
-                    learned.number = msg.getControllerNumber();
-                    learned.midiChannel = ch;
-                }
+                learned = makeLearnedTrigger(MidiTriggerType::CC, msg.getControllerNumber());
                 captured = true;
             }
         }
@@ -408,55 +401,17 @@ void MidiRouter::processMidiMessage(const juce::String& deviceName, const juce::
         {
             if (msg.isNoteOn(false))
             {
-                const int effNote = foldFcbBankNumber(msg.getNoteNumber(), ignoreBanks);
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::Note, ch, effNote))
-                {
-                    learned.type = MidiTriggerType::BoardTemplate;
-                    learned.templateControl = match->name;
-                    learned.midiChannel = match->midiChannel;
-                    learned.number = match->number;
-                }
-                else
-                {
-                    learned.type = MidiTriggerType::Note;
-                    learned.number = effNote;
-                    learned.midiChannel = ch;
-                }
+                learned = makeLearnedTrigger(MidiTriggerType::Note, foldFcbBankNumber(msg.getNoteNumber(), ignoreBanks));
                 captured = true;
             }
             else if (msg.isController() && msg.getControllerValue() >= 64)
             {
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::CC, ch, msg.getControllerNumber()))
-                {
-                    learned.type = MidiTriggerType::BoardTemplate;
-                    learned.templateControl = match->name;
-                    learned.midiChannel = match->midiChannel;
-                    learned.number = match->number;
-                }
-                else
-                {
-                    learned.type = MidiTriggerType::CC;
-                    learned.number = msg.getControllerNumber();
-                    learned.midiChannel = ch;
-                }
+                learned = makeLearnedTrigger(MidiTriggerType::CC, msg.getControllerNumber());
                 captured = true;
             }
             else if (msg.isProgramChange())
             {
-                const int effPc = foldFcbBankNumber(msg.getProgramChangeNumber(), ignoreBanks);
-                if (const auto* match = tpl.findControlMatchingMidi(MidiTriggerType::ProgramChange, ch, effPc))
-                {
-                    learned.type = MidiTriggerType::BoardTemplate;
-                    learned.templateControl = match->name;
-                    learned.midiChannel = match->midiChannel;
-                    learned.number = match->number;
-                }
-                else
-                {
-                    learned.type = MidiTriggerType::ProgramChange;
-                    learned.number = effPc;
-                    learned.midiChannel = ch;
-                }
+                learned = makeLearnedTrigger(MidiTriggerType::ProgramChange, foldFcbBankNumber(msg.getProgramChangeNumber(), ignoreBanks));
                 captured = true;
             }
         }

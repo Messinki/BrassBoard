@@ -9,6 +9,11 @@ namespace brassboard {
 ChannelStrip::ChannelStrip(InputChannelConfig cfg)
     : config(std::move(cfg))
 {
+    inputChannelLeftAtomic.store(config.inputChannelLeft, std::memory_order_relaxed);
+    inputChannelRightAtomic.store(config.inputChannelRight, std::memory_order_relaxed);
+    outputChannelLeftAtomic.store(config.outputChannelLeft, std::memory_order_relaxed);
+    outputChannelRightAtomic.store(config.outputChannelRight, std::memory_order_relaxed);
+    feedTunerAtomic.store(config.feedTuner, std::memory_order_relaxed);
     removeDryPolarityFlipAtomic.store(config.removeDryPolarityFlip, std::memory_order_relaxed);
     wetMasterGainAtomic.store(config.wetMasterGain, std::memory_order_relaxed);
     hpfEnabledAtomic.store(config.hpfEnabled, std::memory_order_relaxed);
@@ -21,27 +26,13 @@ void ChannelStrip::prepareStripOnly(double sampleRate, int maxBlockSize)
     currentSampleRate = sampleRate > 8000.0 ? sampleRate : 48000.0;
     maxBlockSamples = std::max(64, maxBlockSize);
 
+    rawDryBuffer.setSize(2, maxBlockSamples, false, true, true);
     nodeInputScratch.setSize(2, maxBlockSamples, false, true, true);
     wetOutBuffer.setSize(2, maxBlockSamples, false, true, true);
-    tunerMonoScratch.assign(static_cast<size_t>(maxBlockSamples), 0.0f);
 
-    // Prepare zero-latency Butterworth TPT High-Pass Filter stages
-    juce::dsp::ProcessSpec spec;
-    spec.sampleRate = currentSampleRate;
-    spec.maximumBlockSize = static_cast<juce::uint32>(maxBlockSamples);
-    spec.numChannels = 2;
-
-    hpfStage1.prepare(spec);
-    hpfStage1.setType(juce::dsp::StateVariableTPTFilterType::highpass);
-    hpfStage1.reset();
-
-    hpfStage2.prepare(spec);
-    hpfStage2.setType(juce::dsp::StateVariableTPTFilterType::highpass);
-    hpfStage2.reset();
-
-    appliedHpfCutoffHz = -1.0f;
-    appliedHpfSlopeDb = -1;
-    updateHpfFilterIfNeeded();
+    inputHpf.prepare(currentSampleRate, maxBlockSamples);
+    inputHpf.updateIfNeeded(hpfCutoffHzAtomic.load(std::memory_order_relaxed),
+                            hpfSlopeDbAtomic.load(std::memory_order_relaxed));
 
     lastMasterGainAudio = wetMasterGainAtomic.load(std::memory_order_relaxed);
     masterGainRamp.setImmediate(lastMasterGainAudio);
@@ -71,41 +62,30 @@ void ChannelStrip::rebuildGraphPlan()
     auto connections = config.patchConnections;
     if (connections.empty())
     {
-        connections.push_back({ kNodeDryIn, kNodeInputHpf });
-        juce::String feedSrc = kNodeInputHpf;
-        std::vector<juce::String> upstreamWet;
+        std::vector<std::pair<juce::String, bool>> orderedSlots;
+        orderedSlots.reserve(slots.size());
         for (const auto& s : slots)
         {
-            if (!s) continue;
-            if (s->isAlwaysOnUtility())
-            {
-                connections.push_back({ feedSrc, s->getId() });
-                feedSrc = s->getId();
-            }
-            else
-            {
-                connections.push_back({ feedSrc, s->getId() });
-                for (const auto& prev : upstreamWet)
-                    connections.push_back({ prev, s->getId() });
-                connections.push_back({ s->getId(), kNodeWetOut });
-                upstreamWet.push_back(s->getId());
-            }
+            if (s)
+                orderedSlots.emplace_back(s->getId(), s->isAlwaysOnUtility());
         }
+        connections = InputChannelConfig::buildDefaultPatchConnections(orderedSlots);
     }
 
-    // Assign buffer indices: 0 = DRY IN, 1 = HPF, 2..N+1 = slots[0..N-1]
-    const int numBuffers = 2 + static_cast<int>(slots.size());
+    // Assign buffer indices: 0 = DRY IN (with inline Default Input HPF), 1..N = slots[0..N-1]
+    // Legacy kNodeInputHpf is aliased directly to index 0 so legacy graphs execute identically.
+    const int numBuffers = 1 + static_cast<int>(slots.size());
     nodeOutputs.resize(static_cast<size_t>(numBuffers));
     for (auto& buf : nodeOutputs)
         buf.setSize(2, maxBlockSamples, false, true, true);
 
     std::map<juce::String, int> idToIdx;
     idToIdx[kNodeDryIn] = 0;
-    idToIdx[kNodeInputHpf] = 1;
+    idToIdx[kNodeInputHpf] = 0;
     for (size_t i = 0; i < slots.size(); ++i)
     {
         if (slots[i])
-            idToIdx[slots[i]->getId()] = static_cast<int>(i) + 2;
+            idToIdx[slots[i]->getId()] = static_cast<int>(i) + 1;
     }
 
     // Build adjacency + in-degrees for Kahn's topological sort (over processing nodes 1..numBuffers-1)
@@ -153,7 +133,7 @@ void ChannelStrip::rebuildGraphPlan()
     }
 
     compiledSteps.clear();
-    compiledSteps.reserve(static_cast<size_t>(numBuffers - 1));
+    compiledSteps.reserve(static_cast<size_t>(std::max(0, numBuffers - 1)));
     std::vector<bool> scheduled(static_cast<size_t>(numBuffers), false);
 
     while (!ready.empty())
@@ -164,8 +144,7 @@ void ChannelStrip::rebuildGraphPlan()
 
         GraphStep step;
         step.outputBufferIdx = u;
-        step.isHpf = (u == 1);
-        step.slot = (u >= 2) ? slots[static_cast<size_t>(u - 2)].get() : nullptr;
+        step.slot = slots[static_cast<size_t>(u - 1)].get();
         step.inputBufferIndices = incoming[static_cast<size_t>(u)];
         compiledSteps.push_back(std::move(step));
 
@@ -183,38 +162,10 @@ void ChannelStrip::rebuildGraphPlan()
         {
             GraphStep step;
             step.outputBufferIdx = idx;
-            step.isHpf = (idx == 1);
-            step.slot = (idx >= 2) ? slots[static_cast<size_t>(idx - 2)].get() : nullptr;
+            step.slot = slots[static_cast<size_t>(idx - 1)].get();
             step.inputBufferIndices = incoming[static_cast<size_t>(idx)];
             compiledSteps.push_back(std::move(step));
         }
-    }
-}
-
-void ChannelStrip::updateHpfFilterIfNeeded() noexcept
-{
-    const float targetHz = hpfCutoffHzAtomic.load(std::memory_order_relaxed);
-    const int targetSlope = hpfSlopeDbAtomic.load(std::memory_order_relaxed);
-
-    if (std::abs(targetHz - appliedHpfCutoffHz) < 0.05f && targetSlope == appliedHpfSlopeDb)
-        return;
-
-    appliedHpfCutoffHz = targetHz;
-    appliedHpfSlopeDb = targetSlope;
-
-    hpfStage1.setCutoffFrequency(targetHz);
-    hpfStage2.setCutoffFrequency(targetHz);
-
-    if (targetSlope == 24)
-    {
-        // Exact 4th-order maximally flat Butterworth Q values (no resonant peak!)
-        hpfStage1.setResonance(0.5411961f);
-        hpfStage2.setResonance(1.3065630f);
-    }
-    else
-    {
-        // Exact 2nd-order Butterworth Q = 1 / sqrt(2)
-        hpfStage1.setResonance(0.70710678f);
     }
 }
 
@@ -274,43 +225,68 @@ void ChannelStrip::processBlock(const float* const* inputChannelData, int numInp
                                 float* const* outputChannelData, int numOutputChannels,
                                 int numSamples,
                                 bool globalAuditionDry,
-                                TunerEngine* tuner) noexcept
+                                float* tunerAccumBuf,
+                                bool* tunerAccumHasData) noexcept
 {
-    if (numSamples <= 0 || nodeOutputs.size() < 2)
+    if (numSamples <= 0 || nodeOutputs.empty())
         return;
 
     const int n = std::min(numSamples, maxBlockSamples);
 
-    // 1. DRY IN node (Buffer 0): capture hardware trumpet input + feed zero-latency Tuner
-    const int inL = config.inputChannelLeft;
-    const int inR = config.inputChannelRight;
+    // 1. Capture raw hardware trumpet input (feeds zero-latency Stage Tuner & Audition Dry untouched)
+    const int inL = inputChannelLeftAtomic.load(std::memory_order_relaxed);
+    const int inR = inputChannelRightAtomic.load(std::memory_order_relaxed);
 
     const float* srcL = (inputChannelData != nullptr && inL >= 0 && inL < numInputChannels) ? inputChannelData[inL] : nullptr;
     const float* srcR = (inR >= 0 && inputChannelData != nullptr && inR < numInputChannels) ? inputChannelData[inR] : srcL;
 
-    auto* dryL = nodeOutputs[0].getWritePointer(0);
-    auto* dryR = nodeOutputs[0].getWritePointer(1);
+    auto* rawL = rawDryBuffer.getWritePointer(0);
+    auto* rawR = rawDryBuffer.getWritePointer(1);
+    auto* graphInL = nodeOutputs[0].getWritePointer(0);
+    auto* graphInR = nodeOutputs[0].getWritePointer(1);
+
+    const bool shouldFeedTuner = feedTunerAtomic.load(std::memory_order_relaxed)
+                                 && tunerAccumBuf != nullptr
+                                 && tunerAccumHasData != nullptr;
+    const bool tunerAlreadyHasData = shouldFeedTuner && *tunerAccumHasData;
 
     float inPeak = 0.0f;
     for (int i = 0; i < n; ++i)
     {
         const float l = srcL ? srcL[i] : 0.0f;
         const float r = srcR ? srcR[i] : 0.0f;
-        dryL[i] = l;
-        dryR[i] = r;
-        tunerMonoScratch[static_cast<size_t>(i)] = 0.5f * (l + r);
+        rawL[i] = l;
+        rawR[i] = r;
+        graphInL[i] = l;
+        graphInR[i] = r;
+        if (shouldFeedTuner)
+        {
+            const float mono = 0.5f * (l + r);
+            if (tunerAlreadyHasData)
+                tunerAccumBuf[i] += mono;
+            else
+                tunerAccumBuf[i] = mono;
+        }
         const float mag = std::max(std::abs(l), std::abs(r));
         if (mag > inPeak)
             inPeak = mag;
     }
 
+    if (shouldFeedTuner)
+        *tunerAccumHasData = true;
+
     const float prevIn = inputPeakAtomic.load(std::memory_order_relaxed);
     inputPeakAtomic.store(inPeak > prevIn ? inPeak : (prevIn * 0.85f + inPeak * 0.15f), std::memory_order_relaxed);
 
-    if (config.feedTuner && tuner != nullptr)
-        tuner->pushSamples(tunerMonoScratch.data(), n);
+    // 1b. Built-in Default Input High-Pass Filter right after DRY IN (no separate graph node needed!)
+    if (hpfEnabledAtomic.load(std::memory_order_relaxed))
+    {
+        inputHpf.processInPlace(nodeOutputs[0], 2, n,
+                                hpfCutoffHzAtomic.load(std::memory_order_relaxed),
+                                hpfSlopeDbAtomic.load(std::memory_order_relaxed));
+    }
 
-    // 2. Execute topological DAG nodes (HPF, Always-On EQ/Utilities, Pedal-Controlled Wet FX)
+    // 2. Execute topological DAG nodes (Always-On Utilities/HPF/EQ, Pedal-Controlled Wet FX)
     for (const auto& step : compiledSteps)
     {
         auto* inScratchL = nodeInputScratch.getWritePointer(0);
@@ -328,31 +304,8 @@ void ChannelStrip::processBlock(const float* const* inputChannelData, int numInp
         }
 
         auto& outBuf = nodeOutputs[static_cast<size_t>(step.outputBufferIdx)];
-
-        if (step.isHpf)
-        {
-            outBuf.copyFrom(0, 0, nodeInputScratch, 0, 0, n);
-            outBuf.copyFrom(1, 0, nodeInputScratch, 1, 0, n);
-
-            if (hpfEnabledAtomic.load(std::memory_order_relaxed))
-            {
-                updateHpfFilterIfNeeded();
-                juce::AudioBuffer<float> hpfView(outBuf.getArrayOfWritePointers(), 2, n);
-                juce::dsp::AudioBlock<float> block(hpfView);
-                juce::dsp::ProcessContextReplacing<float> ctx(block);
-                hpfStage1.process(ctx);
-                if (appliedHpfSlopeDb == 24)
-                    hpfStage2.process(ctx);
-            }
-
-            float hPeak = std::max(outBuf.getMagnitude(0, 0, n), outBuf.getMagnitude(1, 0, n));
-            const float prevH = hpfPeakAtomic.load(std::memory_order_relaxed);
-            hpfPeakAtomic.store(hPeak > prevH ? hPeak : (prevH * 0.85f + hPeak * 0.15f), std::memory_order_relaxed);
-        }
-        else if (step.slot != nullptr)
-        {
+        if (step.slot != nullptr)
             step.slot->processGraph(nodeInputScratch, outBuf, n);
-        }
     }
 
     // 3. WET OUT node: sum all wired outputs destined for Clarett playback
@@ -366,8 +319,8 @@ void ChannelStrip::processBlock(const float* const* inputChannelData, int numInp
     {
         if (srcIdx < 0 || srcIdx >= static_cast<int>(nodeOutputs.size()))
             continue;
-        // Guard: in Wet-Only Clarett mode, never leak direct DRY IN (0) or raw HPF (1) straight into WET OUT!
-        if (wetOnlyMode && (srcIdx == 0 || srcIdx == 1))
+        // Guard: in Wet-Only Clarett mode, never leak direct DRY IN (0) straight into WET OUT!
+        if (wetOnlyMode && srcIdx == 0)
             continue;
 
         juce::FloatVectorOperations::add(wetL, nodeOutputs[static_cast<size_t>(srcIdx)].getReadPointer(0), n);
@@ -394,8 +347,8 @@ void ChannelStrip::processBlock(const float* const* inputChannelData, int numInp
         const float mGain = masterGainRamp.getNextValue();
         const float dryAdd = dryAuditionSmooth.getNextValue();
 
-        const float outL = wetL[i] * mGain + dryL[i] * dryAdd;
-        const float outR = wetR[i] * mGain + dryR[i] * dryAdd;
+        const float outL = wetL[i] * mGain + rawL[i] * dryAdd;
+        const float outR = wetR[i] * mGain + rawR[i] * dryAdd;
 
         wetL[i] = outL;
         wetR[i] = outR;
@@ -411,8 +364,8 @@ void ChannelStrip::processBlock(const float* const* inputChannelData, int numInp
     // 5. Accumulate onto hardware output pair
     if (outputChannelData != nullptr && numOutputChannels > 0)
     {
-        const int outLIdx = config.outputChannelLeft;
-        const int outRIdx = config.outputChannelRight;
+        const int outLIdx = outputChannelLeftAtomic.load(std::memory_order_relaxed);
+        const int outRIdx = outputChannelRightAtomic.load(std::memory_order_relaxed);
 
         if (outLIdx >= 0 && outLIdx < numOutputChannels && outputChannelData[outLIdx] != nullptr)
             juce::FloatVectorOperations::add(outputChannelData[outLIdx], wetL, n);

@@ -70,14 +70,6 @@ MidiTrigger midiTriggerFromVar(const juce::var& v)
     return t;
 }
 
-juce::String sanitizeFileName(const juce::String& name)
-{
-    auto safe = juce::File::createLegalFileName(name.trim());
-    if (safe.isEmpty())
-        safe = "Untitled Set";
-    return safe;
-}
-
 } // namespace
 
 juce::File RigSerializer::getSetsDirectory()
@@ -114,8 +106,6 @@ juce::var RigSerializer::toVar(const RigSet& set)
         chObj->setProperty("hpfSlopeDb", ch.hpfSlopeDb);
         chObj->setProperty("dryInX", static_cast<double>(ch.dryInX));
         chObj->setProperty("dryInY", static_cast<double>(ch.dryInY));
-        chObj->setProperty("hpfX", static_cast<double>(ch.hpfX));
-        chObj->setProperty("hpfY", static_cast<double>(ch.hpfY));
         chObj->setProperty("wetOutX", static_cast<double>(ch.wetOutX));
         chObj->setProperty("wetOutY", static_cast<double>(ch.wetOutY));
 
@@ -131,7 +121,6 @@ juce::var RigSerializer::toVar(const RigSet& set)
             sObj->setProperty("alwaysOnUtility", slot.alwaysOnUtility);
             sObj->setProperty("cutoffMode", static_cast<int>(slot.cutoffMode));
             sObj->setProperty("resetTailsOnGateClose", slot.resetTailsOnGateClose);
-            sObj->setProperty("wetMode", static_cast<int>(slot.wetMode));
             sObj->setProperty("wetGain", static_cast<double>(slot.wetGain));
             sObj->setProperty("nodeX", static_cast<double>(slot.nodeX));
             sObj->setProperty("nodeY", static_cast<double>(slot.nodeY));
@@ -248,8 +237,6 @@ bool RigSerializer::fromVar(const juce::var& v, RigSet& outSet)
             ch.hpfSlopeDb = chObj->hasProperty("hpfSlopeDb") ? static_cast<int>(chObj->getProperty("hpfSlopeDb")) : 24;
             if (chObj->hasProperty("dryInX"))  ch.dryInX  = static_cast<float>(static_cast<double>(chObj->getProperty("dryInX")));
             if (chObj->hasProperty("dryInY"))  ch.dryInY  = static_cast<float>(static_cast<double>(chObj->getProperty("dryInY")));
-            if (chObj->hasProperty("hpfX"))    ch.hpfX    = static_cast<float>(static_cast<double>(chObj->getProperty("hpfX")));
-            if (chObj->hasProperty("hpfY"))    ch.hpfY    = static_cast<float>(static_cast<double>(chObj->getProperty("hpfY")));
             if (chObj->hasProperty("wetOutX")) ch.wetOutX = static_cast<float>(static_cast<double>(chObj->getProperty("wetOutX")));
             if (chObj->hasProperty("wetOutY")) ch.wetOutY = static_cast<float>(static_cast<double>(chObj->getProperty("wetOutY")));
 
@@ -270,7 +257,6 @@ bool RigSerializer::fromVar(const juce::var& v, RigSet& outSet)
                     s.alwaysOnUtility = sObj->hasProperty("alwaysOnUtility") ? static_cast<bool>(sObj->getProperty("alwaysOnUtility")) : false;
                     s.cutoffMode = static_cast<CutoffMode>(static_cast<int>(sObj->getProperty("cutoffMode")));
                     s.resetTailsOnGateClose = sObj->hasProperty("resetTailsOnGateClose") ? static_cast<bool>(sObj->getProperty("resetTailsOnGateClose")) : true;
-                    s.wetMode = static_cast<WetExtractionMode>(static_cast<int>(sObj->getProperty("wetMode")));
                     s.wetGain = sObj->hasProperty("wetGain") ? static_cast<float>(static_cast<double>(sObj->getProperty("wetGain"))) : 1.0f;
                     if (sObj->hasProperty("nodeX")) s.nodeX = static_cast<float>(static_cast<double>(sObj->getProperty("nodeX")));
                     if (sObj->hasProperty("nodeY")) s.nodeY = static_cast<float>(static_cast<double>(sObj->getProperty("nodeY")));
@@ -304,6 +290,8 @@ bool RigSerializer::fromVar(const juce::var& v, RigSet& outSet)
                     }
                 }
             }
+
+            ch.migrateLegacyInputHpfConnections();
 
             if (ch.patchConnections.empty())
             {
@@ -433,7 +421,7 @@ std::vector<SavedSetEntry> RigSerializer::listSavedSets()
 
 juce::File RigSerializer::saveSetByName(const RigSet& set)
 {
-    const auto file = getSetsDirectory().getChildFile(sanitizeFileName(set.name) + ".brassset.json");
+    const auto file = getSetsDirectory().getChildFile(sanitizeLegalFileName(set.name, "Untitled Set") + ".brassset.json");
     saveSetToFile(set, file);
     saveLastActiveSetName(set.name);
     return file;
@@ -481,7 +469,6 @@ RigSet RigSerializer::createTrumpetStarterSet(const AudioEngine& engine)
         delaySlot.pluginDesc = *delayDesc;
         delaySlot.startEnabled = false;
         delaySlot.cutoffMode = CutoffMode::InputGateTails;
-        delaySlot.wetMode = WetExtractionMode::Plugin100PercentWet;
         delaySlot.wetGain = 1.0f;
         delaySlot.delaySync.mode = DelaySyncMode::HostBpmSync;
         delaySlot.delaySync.fraction = BeatFraction::DottedEighth;
@@ -497,7 +484,6 @@ RigSet RigSerializer::createTrumpetStarterSet(const AudioEngine& engine)
         revSlot.pluginDesc = *reverbDesc;
         revSlot.startEnabled = false;
         revSlot.cutoffMode = CutoffMode::InputGateTails;
-        revSlot.wetMode = WetExtractionMode::Plugin100PercentWet;
         revSlot.wetGain = 1.0f;
         reverbSlotId = revSlot.id;
         trumpet.fxChain.push_back(std::move(revSlot));
