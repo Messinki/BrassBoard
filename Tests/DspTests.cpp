@@ -598,13 +598,55 @@ void testTapTempoAndSubdivisions()
     const double bpm100 = clock.registerTap(6500.0); // +600ms
     expect(std::abs(bpm100 - 100.0) < 0.05, "Tap #2 after 1.4s pause locks cleanly to 100.0 BPM");
 
-    expect(std::abs(computeDelayMs(120.0, BeatFraction::Quarter) - 500.0) < 1e-3, "1/4 note @ 120 BPM = 500 ms");
-    expect(std::abs(computeDelayMs(120.0, BeatFraction::DottedEighth) - 375.0) < 1e-3, "1/8D note @ 120 BPM = 375 ms");
-    expect(std::abs(computeDelayMs(120.0, BeatFraction::TripletEighth) - (500.0 / 3.0)) < 1e-2, "1/8T note @ 120 BPM = 166.67 ms");
+    auto posBefore = clock.getPosition();
+    expect(posBefore.hasValue()
+           && posBefore->getIsPlaying()
+           && std::abs(*posBefore->getBpm() - 100.0) < 0.05
+           && posBefore->getTimeSignature().hasValue()
+           && posBefore->getTimeSignature()->numerator == 4
+           && posBefore->getTimeSignature()->denominator == 4,
+           "AudioPlayHead reports live tapped BPM, playing state, and 4/4 time signature to AU/VST3 plugins");
 
-    auto pos = clock.getPosition();
-    expect(pos.hasValue() && pos->getIsPlaying() && std::abs(*pos->getBpm() - 100.0) < 0.05,
-           "AudioPlayHead reports live tapped BPM and playing state to AU/VST3 plugins");
+    const double ppqStart = posBefore->getPpqPosition().orFallback(0.0);
+    clock.advanceSamples(48000); // 1.0 second @ 100 BPM = 100/60 quarter-note beats
+    auto posAfter = clock.getPosition();
+    const double ppqDelta = posAfter->getPpqPosition().orFallback(0.0) - ppqStart;
+    expect(std::abs(ppqDelta - (100.0 / 60.0)) < 1e-4,
+           "AudioPlayHead PPQ advances at 1 quarter-note beat per tap (100 BPM = 1.6667 beats/sec)");
+}
+
+void testBuiltinEditorLifecycle()
+{
+    auto verifyRepeatedRecreate = [](juce::AudioProcessor& proc, const std::string& label)
+    {
+        bool allCreated = true;
+        bool allCleared = true;
+        for (int i = 0; i < 4; ++i)
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> ed(proc.createEditorAndMakeActive());
+            if (ed == nullptr || proc.getActiveEditor() != ed.get())
+            {
+                allCreated = false;
+                break;
+            }
+            ed.reset();
+            if (proc.getActiveEditor() != nullptr)
+            {
+                allCleared = false;
+                break;
+            }
+        }
+        expect(allCreated && allCleared,
+               label + " editor cleanly clears activeEditor on close and recreates across repeated node switches");
+    };
+
+    PolyPitchShifterProcessor pitchProc;
+    pitchProc.prepareToPlay(48000.0, 64);
+    verifyRepeatedRecreate(pitchProc, "PolyPitchShifterProcessor");
+
+    HighPassFilterProcessor hpfProc;
+    hpfProc.prepareToPlay(48000.0, 64);
+    verifyRepeatedRecreate(hpfProc, "HighPassFilterProcessor");
 }
 
 void testTrumpetTunerAndTransposition()
@@ -1985,6 +2027,7 @@ int main()
     testAlwaysOnHighPassFilterAndModularGraph();
     testInputGatingTailsVsHardCutoffFlush();
     testTapTempoAndSubdivisions();
+    testBuiltinEditorLifecycle();
     testTrumpetTunerAndTransposition();
     testSerializerRoundTrip();
     testMidiBoardTemplatesAndBounceFilter();

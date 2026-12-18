@@ -212,15 +212,6 @@ void ChannelStrip::returnAllToOffDefault() noexcept
     }
 }
 
-void ChannelStrip::notifyBpmChanged(double bpm) noexcept
-{
-    for (const auto& s : slots)
-    {
-        if (s)
-            s->applyDelaySyncForBpm(bpm);
-    }
-}
-
 void ChannelStrip::processBlock(const float* const* inputChannelData, int numInputChannels,
                                 float* const* outputChannelData, int numOutputChannels,
                                 int numSamples,

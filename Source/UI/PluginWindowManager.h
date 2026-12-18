@@ -36,6 +36,7 @@ private:
         PluginEditorWindow(const juce::String& title,
                            juce::AudioProcessorEditor* editor,
                            std::function<void()> onClose);
+        ~PluginEditorWindow() override;
         void closeButtonPressed() override;
 
     private:

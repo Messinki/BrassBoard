@@ -102,6 +102,7 @@ public:
     ~PolyPitchShifterEditor() override
     {
         stopTimer();
+        processor.editorBeingDeleted(this);
         setLookAndFeel(nullptr);
     }
 

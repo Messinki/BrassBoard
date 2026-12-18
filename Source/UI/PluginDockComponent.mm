@@ -142,8 +142,11 @@ struct PluginDockComponent::NativeHostImpl
         // Destroy the AU/VST3 AudioProcessorEditor FIRST while its parent NSView peer is still alive!
         if (editor != nullptr)
         {
+            auto* ed = editor.get();
+            if (auto* proc = ed->getAudioProcessor())
+                proc->editorBeingDeleted(ed);
             if (contentHolder != nullptr)
-                contentHolder->removeChildComponent(editor.get());
+                contentHolder->removeChildComponent(ed);
             editor.reset();
         }
         if (contentHolder != nullptr)
@@ -345,7 +348,10 @@ void PluginDockComponent::destroyEditorsOnly()
 {
     if (embeddedJuceEditor != nullptr)
     {
-        juceEditorHolder->removeChildComponent(embeddedJuceEditor.get());
+        auto* ed = embeddedJuceEditor.get();
+        if (auto* proc = ed->getAudioProcessor())
+            proc->editorBeingDeleted(ed);
+        juceEditorHolder->removeChildComponent(ed);
         embeddedJuceEditor.reset();
     }
     if (nativeHost != nullptr)

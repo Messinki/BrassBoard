@@ -88,7 +88,6 @@ public:
 
     void killAllTails() noexcept;
     void returnAllToOffDefault() noexcept;
-    void notifyBpmChanged(double bpm) noexcept;
 
     float getInputPeak() const noexcept { return inputPeakAtomic.load(std::memory_order_relaxed); }
     float getOutputPeak() const noexcept { return outputPeakAtomic.load(std::memory_order_relaxed); }

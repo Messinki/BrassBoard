@@ -16,6 +16,16 @@ PluginWindowManager::PluginEditorWindow::PluginEditorWindow(const juce::String& 
     setVisible(true);
 }
 
+PluginWindowManager::PluginEditorWindow::~PluginEditorWindow()
+{
+    if (auto* ed = dynamic_cast<juce::AudioProcessorEditor*>(getContentComponent()))
+    {
+        if (auto* proc = ed->getAudioProcessor())
+            proc->editorBeingDeleted(ed);
+    }
+    clearContentComponent();
+}
+
 void PluginWindowManager::PluginEditorWindow::closeButtonPressed()
 {
     if (closePending)

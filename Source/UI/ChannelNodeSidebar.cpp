@@ -1,6 +1,4 @@
 #include "UI/ChannelNodeSidebar.h"
-#include "Audio/HighPassFilterProcessor.h"
-#include "Audio/PolyPitchShifterProcessor.h"
 #include "UI/UiHelpers.h"
 #include <algorithm>
 #include <cmath>
@@ -93,7 +91,7 @@ ChannelNodeSidebar::ChannelNodeSidebar(AudioEngine& engine)
     addLeft(channelPicker);
 
     for (auto* lbl : { &chNameLbl, &chInLeftLbl, &chInRightLbl, &chOutLbl, &chWetGainLbl,
-                       &nodeWetGainLbl, &nodeDelaySyncLbl })
+                       &nodeWetGainLbl })
     {
         lbl->setFont(theme::makeFont(11.0f, true));
         lbl->setColour(juce::Label::textColourId, theme::textSecondary);
@@ -189,35 +187,6 @@ ChannelNodeSidebar::ChannelNodeSidebar(AudioEngine& engine)
     ui::configureGainDbSlider(nodeWetGainSlider, 0.0);
     nodeWetGainSlider.onValueChange = [this]() { if (!suppressCallbacks) commitSelectedSlotEdits(); };
     addLeft(nodeWetGainSlider);
-
-    nodeDelayModeBox.addItem("Delay Sync: Off", 1);
-    nodeDelayModeBox.addItem("Host BPM Sync", 2);
-    nodeDelayModeBox.addItem("Beat Fraction -> Param", 3);
-    nodeDelayModeBox.addItem("Fixed ms -> Param", 4);
-    nodeDelayModeBox.onChange = [this]()
-    {
-        if (suppressCallbacks) return;
-        commitSelectedSlotEdits();
-        rebuildNodeInspector();
-    };
-    addLeft(nodeDelayModeBox);
-
-    for (int f = 0; f <= static_cast<int>(BeatFraction::TripletSixteenth); ++f)
-        nodeDelayFracBox.addItem(beatFractionToString(static_cast<BeatFraction>(f)), f + 1);
-    nodeDelayFracBox.onChange = [this]() { if (!suppressCallbacks) commitSelectedSlotEdits(); };
-    addLeft(nodeDelayFracBox);
-
-    nodeDelayFixedMsEdit.setInputRestrictions(6, "0123456789.");
-    nodeDelayFixedMsEdit.onTextChange = [this]() { if (!suppressCallbacks) commitSelectedSlotEdits(); };
-    addLeft(nodeDelayFixedMsEdit);
-
-    nodeDelayParamBox.onChange = [this]() { if (!suppressCallbacks) commitSelectedSlotEdits(); };
-    addLeft(nodeDelayParamBox);
-
-    nodeDelayInfoLbl.setFont(theme::makeFont(10.5f, true, true));
-    nodeDelayInfoLbl.setColour(juce::Label::textColourId, theme::accentAmber);
-    nodeDelayInfoLbl.setJustificationType(juce::Justification::centredRight);
-    addLeft(nodeDelayInfoLbl);
 }
 
 ChannelNodeSidebar::~ChannelNodeSidebar() = default;
@@ -374,9 +343,7 @@ void ChannelNodeSidebar::rebuildNodeInspector()
     {
         for (auto* c : std::initializer_list<juce::Component*>{
                  &nodeNameEdit, &nodeTestActiveBtn, &nodeAutoWetBtn, &nodeRemoveBtn,
-                 &nodeWetGainLbl, &nodeWetGainSlider,
-                 &nodeDelaySyncLbl, &nodeDelayModeBox, &nodeDelayFracBox,
-                 &nodeDelayFixedMsEdit, &nodeDelayParamBox, &nodeDelayInfoLbl })
+                 &nodeWetGainLbl, &nodeWetGainSlider })
             c->setVisible(vis);
     };
 
@@ -444,8 +411,6 @@ void ChannelNodeSidebar::rebuildNodeInspector()
         const bool isAlwaysOn = slotCfg->alwaysOnUtility;
         const bool isBuiltin = (slotCfg->pluginDesc.pluginFormatName == "Built-in");
         auto liveSlot = audioEngine.findLiveSlot(selectedChannelId, selectedNodeId);
-        const bool isPitchNode = liveSlot && (dynamic_cast<PolyPitchShifterProcessor*>(liveSlot->getProcessor()) != nullptr);
-        const bool isHpfNode = liveSlot && (dynamic_cast<HighPassFilterProcessor*>(liveSlot->getProcessor()) != nullptr);
 
         const auto vis = ui::resolveSlotVisualAssignment(
             *slotCfg, liveSlot,
@@ -465,45 +430,6 @@ void ChannelNodeSidebar::rebuildNodeInspector()
 
         nodeTestActiveBtn.setVisible(!isAlwaysOn);
         nodeAutoWetBtn.setVisible(!isBuiltin);
-
-        const bool showDelaySync = (!isBuiltin && !isPitchNode && !isHpfNode);
-        nodeDelaySyncLbl.setVisible(showDelaySync);
-        nodeDelayModeBox.setVisible(showDelaySync);
-
-        if (showDelaySync)
-        {
-            nodeDelayModeBox.setSelectedId(static_cast<int>(slotCfg->delaySync.mode) + 1, juce::dontSendNotification);
-            nodeDelayFracBox.setSelectedId(static_cast<int>(slotCfg->delaySync.fraction) + 1, juce::dontSendNotification);
-            nodeDelayFixedMsEdit.setText(juce::String(slotCfg->delaySync.fixedMs, 0), juce::dontSendNotification);
-
-            nodeDelayParamBox.clear(juce::dontSendNotification);
-            nodeDelayParamBox.addItem("(No param target)", 1);
-            if (liveSlot)
-            {
-                if (auto* proc = liveSlot->getProcessor())
-                {
-                    const auto& params = proc->getParameters();
-                    for (int p = 0; p < params.size(); ++p)
-                        if (auto* param = params[p])
-                            nodeDelayParamBox.addItem(juce::String(p) + ": " + param->getName(48), p + 2);
-                }
-            }
-            nodeDelayParamBox.setSelectedId(slotCfg->delaySync.targetParamIndex >= 0 ? (slotCfg->delaySync.targetParamIndex + 2) : 1,
-                                            juce::dontSendNotification);
-
-            const auto dMode = slotCfg->delaySync.mode;
-            nodeDelayFracBox.setVisible(dMode == DelaySyncMode::HostBpmSync || dMode == DelaySyncMode::BeatFractionParam);
-            nodeDelayFixedMsEdit.setVisible(dMode == DelaySyncMode::FixedMsParam);
-            nodeDelayParamBox.setVisible(dMode == DelaySyncMode::BeatFractionParam || dMode == DelaySyncMode::FixedMsParam);
-            nodeDelayInfoLbl.setVisible(dMode != DelaySyncMode::Off);
-        }
-        else
-        {
-            nodeDelayFracBox.setVisible(false);
-            nodeDelayFixedMsEdit.setVisible(false);
-            nodeDelayParamBox.setVisible(false);
-            nodeDelayInfoLbl.setVisible(false);
-        }
     }
 
     suppressCallbacks = false;
@@ -523,14 +449,6 @@ void ChannelNodeSidebar::commitSelectedSlotEdits()
         renamed = (newName != s->displayName);
         s->displayName = newName;
         s->wetGain = uiDbToGain(static_cast<float>(nodeWetGainSlider.getValue()));
-        if (nodeDelayModeBox.isVisible())
-        {
-            s->delaySync.mode = static_cast<DelaySyncMode>(std::max(0, nodeDelayModeBox.getSelectedId() - 1));
-            s->delaySync.fraction = static_cast<BeatFraction>(std::max(0, nodeDelayFracBox.getSelectedId() - 1));
-            s->delaySync.fixedMs = juce::jlimit(1.0, 5000.0, nodeDelayFixedMsEdit.getText().getDoubleValue());
-            s->delaySync.targetParamIndex = nodeDelayParamBox.getSelectedId() - 2;
-            s->delaySync.targetParamName = nodeDelayParamBox.getText();
-        }
     }
 
     audioEngine.syncConfigParametersToRuntime();
@@ -553,26 +471,6 @@ void ChannelNodeSidebar::tickUi()
             nodeTestActiveBtn.setToggleState(active, juce::dontSendNotification);
         nodeTestActiveBtn.setButtonText(active ? "ACTIVE" : (live->isTailAudiblyRinging() ? "TAILS" : "OFF"));
         nodeTestActiveBtn.setColour(juce::TextButton::buttonOnColourId, theme::accentGreen.withAlpha(0.32f));
-    }
-
-    if (nodeDelayModeBox.isVisible())
-    {
-        const auto dMode = static_cast<DelaySyncMode>(std::max(0, nodeDelayModeBox.getSelectedId() - 1));
-        if (dMode == DelaySyncMode::HostBpmSync || dMode == DelaySyncMode::BeatFractionParam)
-        {
-            const auto frac = static_cast<BeatFraction>(std::max(0, nodeDelayFracBox.getSelectedId() - 1));
-            const double ms = computeDelayMs(audioEngine.getTempoClock().getBpm(), frac);
-            nodeDelayInfoLbl.setText(beatFractionToString(frac) + " = " + juce::String(std::round(ms), 0) + " ms",
-                                     juce::dontSendNotification);
-        }
-        else if (dMode == DelaySyncMode::FixedMsParam)
-        {
-            nodeDelayInfoLbl.setText("Fixed " + nodeDelayFixedMsEdit.getText() + " ms", juce::dontSendNotification);
-        }
-        else
-        {
-            nodeDelayInfoLbl.setText("", juce::dontSendNotification);
-        }
     }
 }
 
@@ -677,25 +575,6 @@ void ChannelNodeSidebar::layoutContent()
         }
 
         placeRow(nodeWetGainLbl, nodeWetGainSlider, 22);
-
-        if (nodeDelayModeBox.isVisible())
-        {
-            cy += 3;
-            auto dHead = juce::Rectangle<int>(innerX, cy, innerW, 16);
-            if (nodeDelayInfoLbl.isVisible())
-                nodeDelayInfoLbl.setBounds(dHead.removeFromRight(92));
-            nodeDelaySyncLbl.setBounds(dHead);
-            cy += 16 + 3;
-
-            placeFull(nodeDelayModeBox, 22);
-
-            if (nodeDelayFracBox.isVisible())
-                placeFull(nodeDelayFracBox, 22);
-            if (nodeDelayFixedMsEdit.isVisible())
-                placeFull(nodeDelayFixedMsEdit, 22);
-            if (nodeDelayParamBox.isVisible())
-                placeFull(nodeDelayParamBox, 22);
-        }
     }
 
     const int nodeCardBottom = cy - kGap + kPad;

@@ -46,91 +46,6 @@ inline bool isPreFxUtilityPluginName(const juce::String& pluginName)
         || ln.contains("pro-mb") || ln.contains("soothe");
 }
 
-enum class DelaySyncMode
-{
-    Off = 0,
-    HostBpmSync = 1,       // Plugin locks to host AudioPlayHead BPM natively (e.g. Timeless 3)
-    BeatFractionParam = 2, // Drives a plugin delay-time parameter from tapped BPM * beat fraction
-    FixedMsParam = 3       // Drives a plugin delay-time parameter to a fixed millisecond time
-};
-
-enum class BeatFraction
-{
-    Whole = 0,
-    Half,
-    DottedHalf,
-    TripletHalf,
-    Quarter,
-    DottedQuarter,
-    TripletQuarter,
-    Eighth,
-    DottedEighth,
-    TripletEighth,
-    Sixteenth,
-    DottedSixteenth,
-    TripletSixteenth
-};
-
-inline juce::String beatFractionToString(BeatFraction f)
-{
-    switch (f)
-    {
-        case BeatFraction::Whole:            return "1/1";
-        case BeatFraction::Half:             return "1/2";
-        case BeatFraction::DottedHalf:       return "1/2D";
-        case BeatFraction::TripletHalf:      return "1/2T";
-        case BeatFraction::Quarter:          return "1/4";
-        case BeatFraction::DottedQuarter:    return "1/4D";
-        case BeatFraction::TripletQuarter:   return "1/4T";
-        case BeatFraction::Eighth:           return "1/8";
-        case BeatFraction::DottedEighth:     return "1/8D";
-        case BeatFraction::TripletEighth:    return "1/8T";
-        case BeatFraction::Sixteenth:        return "1/16";
-        case BeatFraction::DottedSixteenth:  return "1/16D";
-        case BeatFraction::TripletSixteenth: return "1/16T";
-    }
-    return "1/4";
-}
-
-inline double beatFractionQuarterMultiplier(BeatFraction f)
-{
-    switch (f)
-    {
-        case BeatFraction::Whole:            return 4.0;
-        case BeatFraction::Half:             return 2.0;
-        case BeatFraction::DottedHalf:       return 3.0;
-        case BeatFraction::TripletHalf:      return 4.0 / 3.0;
-        case BeatFraction::Quarter:          return 1.0;
-        case BeatFraction::DottedQuarter:    return 1.5;
-        case BeatFraction::TripletQuarter:   return 2.0 / 3.0;
-        case BeatFraction::Eighth:           return 0.5;
-        case BeatFraction::DottedEighth:     return 0.75;
-        case BeatFraction::TripletEighth:    return 1.0 / 3.0;
-        case BeatFraction::Sixteenth:        return 0.25;
-        case BeatFraction::DottedSixteenth:  return 0.375;
-        case BeatFraction::TripletSixteenth: return 1.0 / 6.0;
-    }
-    return 1.0;
-}
-
-inline double computeDelayMs(double bpm, BeatFraction fraction)
-{
-    const double clampedBpm = juce::jlimit(20.0, 300.0, bpm);
-    const double quarterMs = 60000.0 / clampedBpm;
-    return quarterMs * beatFractionQuarterMultiplier(fraction);
-}
-
-struct DelaySyncConfig
-{
-    DelaySyncMode mode = DelaySyncMode::Off;
-    BeatFraction fraction = BeatFraction::DottedEighth;
-    double fixedMs = 375.0;
-    int targetParamIndex = -1;
-    juce::String targetParamName;
-    double paramMinMs = 0.0;
-    double paramMaxMs = 2000.0;
-};
-
 struct FxSlotConfig
 {
     juce::String id;
@@ -142,7 +57,6 @@ struct FxSlotConfig
     CutoffMode cutoffMode = CutoffMode::InputGateTails;
     bool resetTailsOnGateClose = true; // Used when cutoffMode == HardCutoffFlush (Control Output Volume)
     float wetGain = 1.0f;
-    DelaySyncConfig delaySync;
 
     // Visual node coordinates inside the Patch Graph Editor
     float nodeX = 360.0f;

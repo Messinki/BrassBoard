@@ -17,7 +17,6 @@ FxSlotNode::FxSlotNode(FxSlotConfig cfg, std::unique_ptr<juce::AudioProcessor> p
     activeCutoffMode.store(static_cast<int>(config.cutoffMode), std::memory_order_relaxed);
     activeResetOnGateClose.store(config.resetTailsOnGateClose, std::memory_order_relaxed);
     wetGainAtomic.store(config.wetGain, std::memory_order_relaxed);
-    setDelaySyncConfig(config.delaySync);
 }
 
 void FxSlotNode::prepareToPlay(double sampleRate, int maxBlockSize, juce::AudioPlayHead* playHead)
@@ -146,16 +145,6 @@ void FxSlotNode::killTailsNow() noexcept
     killPendingAtomic.store(true, std::memory_order_relaxed);
 }
 
-void FxSlotNode::setDelaySyncConfig(const DelaySyncConfig& cfg) noexcept
-{
-    delaySyncModeAtomic.store(static_cast<int>(cfg.mode), std::memory_order_relaxed);
-    delaySyncFractionAtomic.store(static_cast<int>(cfg.fraction), std::memory_order_relaxed);
-    delaySyncFixedMsAtomic.store(cfg.fixedMs, std::memory_order_relaxed);
-    delaySyncParamIndexAtomic.store(cfg.targetParamIndex, std::memory_order_relaxed);
-    delaySyncParamMinMsAtomic.store(cfg.paramMinMs, std::memory_order_relaxed);
-    delaySyncParamMaxMsAtomic.store(cfg.paramMaxMs, std::memory_order_relaxed);
-}
-
 void FxSlotNode::setPluginParameterNormalized(int paramIndex, float normalizedValue) noexcept
 {
     if (processor == nullptr || paramIndex < 0)
@@ -169,31 +158,6 @@ void FxSlotNode::setPluginParameterNormalized(int paramIndex, float normalizedVa
     }
 }
 
-void FxSlotNode::applyDelaySyncForBpm(double bpm) noexcept
-{
-    if (processor == nullptr)
-        return;
-
-    const auto mode = static_cast<DelaySyncMode>(delaySyncModeAtomic.load(std::memory_order_relaxed));
-    if (mode != DelaySyncMode::BeatFractionParam && mode != DelaySyncMode::FixedMsParam)
-        return;
-
-    const int paramIndex = delaySyncParamIndexAtomic.load(std::memory_order_relaxed);
-    if (paramIndex < 0)
-        return;
-
-    const auto fraction = static_cast<BeatFraction>(delaySyncFractionAtomic.load(std::memory_order_relaxed));
-    const double targetMs = (mode == DelaySyncMode::BeatFractionParam)
-        ? computeDelayMs(bpm, fraction)
-        : delaySyncFixedMsAtomic.load(std::memory_order_relaxed);
-
-    const double minMs = delaySyncParamMinMsAtomic.load(std::memory_order_relaxed);
-    const double maxMs = delaySyncParamMaxMsAtomic.load(std::memory_order_relaxed);
-    const double range = std::max(1.0, maxMs - minMs);
-    const float norm = static_cast<float>(juce::jlimit(0.0, 1.0, (targetMs - minMs) / range));
-    setPluginParameterNormalized(paramIndex, norm);
-}
-
 bool FxSlotNode::autoConfigureWetOnly()
 {
     if (processor == nullptr)
@@ -201,7 +165,6 @@ bool FxSlotNode::autoConfigureWetOnly()
 
     bool changed = false;
     const auto& params = processor->getParameters();
-    const juce::String pluginName = config.pluginDesc.name.toLowerCase();
 
     for (auto* p : params)
     {
@@ -235,12 +198,6 @@ bool FxSlotNode::autoConfigureWetOnly()
                 p->setValue(0.75f);
                 changed = true;
             }
-        }
-        // Generic boolean host sync toggle (skip Timeless 3's stepped Delay Sync subdivision selector)
-        else if (!pluginName.contains("timeless") && name == "sync")
-        {
-            p->setValue(1.0f);
-            changed = true;
         }
     }
 

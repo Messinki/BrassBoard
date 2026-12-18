@@ -219,15 +219,6 @@ juce::String FcbBoardComponent::buildPedalSubtitle(const FcbPedalConfig& cfg,
                         return PolyPitchShifterProcessor::formatPitchSummary(pitch->getCurrentSemitones(), false);
                 }
 
-                if (slot.delaySync.mode == DelaySyncMode::HostBpmSync ||
-                    slot.delaySync.mode == DelaySyncMode::BeatFractionParam)
-                {
-                    const double ms = computeDelayMs(audioEngine.getTempoClock().getBpm(), slot.delaySync.fraction);
-                    return beatFractionToString(slot.delaySync.fraction) + "  (" + juce::String(std::round(ms), 0) + " ms)";
-                }
-                if (slot.delaySync.mode == DelaySyncMode::FixedMsParam)
-                    return juce::String(std::round(slot.delaySync.fixedMs), 0) + " ms FIXED";
-
                 return slot.displayName;
             }
         }

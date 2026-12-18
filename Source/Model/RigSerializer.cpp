@@ -125,16 +125,6 @@ juce::var RigSerializer::toVar(const RigSet& set)
             sObj->setProperty("nodeX", static_cast<double>(slot.nodeX));
             sObj->setProperty("nodeY", static_cast<double>(slot.nodeY));
 
-            auto* dObj = new juce::DynamicObject();
-            dObj->setProperty("mode", static_cast<int>(slot.delaySync.mode));
-            dObj->setProperty("fraction", static_cast<int>(slot.delaySync.fraction));
-            dObj->setProperty("fixedMs", slot.delaySync.fixedMs);
-            dObj->setProperty("targetParamIndex", slot.delaySync.targetParamIndex);
-            dObj->setProperty("targetParamName", slot.delaySync.targetParamName);
-            dObj->setProperty("paramMinMs", slot.delaySync.paramMinMs);
-            dObj->setProperty("paramMaxMs", slot.delaySync.paramMaxMs);
-            sObj->setProperty("delaySync", juce::var(dObj));
-
             slotsArr.add(juce::var(sObj));
         }
 
@@ -260,17 +250,6 @@ bool RigSerializer::fromVar(const juce::var& v, RigSet& outSet)
                     s.wetGain = sObj->hasProperty("wetGain") ? static_cast<float>(static_cast<double>(sObj->getProperty("wetGain"))) : 1.0f;
                     if (sObj->hasProperty("nodeX")) s.nodeX = static_cast<float>(static_cast<double>(sObj->getProperty("nodeX")));
                     if (sObj->hasProperty("nodeY")) s.nodeY = static_cast<float>(static_cast<double>(sObj->getProperty("nodeY")));
-
-                    if (auto* dObj = sObj->getProperty("delaySync").getDynamicObject())
-                    {
-                        s.delaySync.mode = static_cast<DelaySyncMode>(static_cast<int>(dObj->getProperty("mode")));
-                        s.delaySync.fraction = static_cast<BeatFraction>(static_cast<int>(dObj->getProperty("fraction")));
-                        s.delaySync.fixedMs = static_cast<double>(dObj->getProperty("fixedMs"));
-                        s.delaySync.targetParamIndex = static_cast<int>(dObj->getProperty("targetParamIndex"));
-                        s.delaySync.targetParamName = dObj->getProperty("targetParamName").toString();
-                        s.delaySync.paramMinMs = static_cast<double>(dObj->getProperty("paramMinMs"));
-                        s.delaySync.paramMaxMs = static_cast<double>(dObj->getProperty("paramMaxMs"));
-                    }
 
                     ch.fxChain.push_back(std::move(s));
                 }
@@ -470,8 +449,6 @@ RigSet RigSerializer::createTrumpetStarterSet(const AudioEngine& engine)
         delaySlot.startEnabled = false;
         delaySlot.cutoffMode = CutoffMode::InputGateTails;
         delaySlot.wetGain = 1.0f;
-        delaySlot.delaySync.mode = DelaySyncMode::HostBpmSync;
-        delaySlot.delaySync.fraction = BeatFraction::DottedEighth;
         delaySlotId = delaySlot.id;
         trumpet.fxChain.push_back(std::move(delaySlot));
     }

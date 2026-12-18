@@ -16,7 +16,7 @@ namespace brassboard {
  * - Pedal-Controlled Wet FX mode with continuous pre-FX Send (0..2 linear / -inf..+6 dB),
  *   Ableton-style exponential fade-in/fade-out, FX Gate output gating, and real DSP Reset/Flush
  *   (including macOS AudioUnitReset) so re-opening starts 100% fresh with zero tail leak
- * - Lock-free Delay Sync parameter driving on BPM changes
+ * - Always-on Host BPM Sync via shared TempoClock AudioPlayHead
  * - Live wet-tail activity metering for stage pedal avatars
  */
 class FxSlotNode
@@ -88,10 +88,8 @@ public:
     // Immediately fades output to 0 and flushes plugin tails (for Kill All Tails / Panic)
     void killTailsNow() noexcept;
 
-    // Expression pedal or delay-sync parameter control (normalized 0..1)
-    void setDelaySyncConfig(const DelaySyncConfig& cfg) noexcept;
+    // Expression pedal plugin parameter control (normalized 0..1)
     void setPluginParameterNormalized(int paramIndex, float normalizedValue) noexcept;
-    void applyDelaySyncForBpm(double bpm) noexcept;
 
     // Auto-sets Mix=100% / Dry=0% for common plugins (e.g. FabFilter Pro-R, Timeless 3) on initial add
     bool autoConfigureWetOnly();
@@ -154,14 +152,6 @@ private:
     std::atomic<bool> wetZeroResetAtomic { false };
     std::atomic<float> wetPeakAtomic { 0.0f };
     std::atomic<bool> killPendingAtomic { false };
-
-    // Lock-free delay-sync snapshot (written on message thread, read on MIDI/audio/message threads)
-    std::atomic<int> delaySyncModeAtomic { static_cast<int>(DelaySyncMode::Off) };
-    std::atomic<int> delaySyncFractionAtomic { static_cast<int>(BeatFraction::DottedEighth) };
-    std::atomic<double> delaySyncFixedMsAtomic { 375.0 };
-    std::atomic<int> delaySyncParamIndexAtomic { -1 };
-    std::atomic<double> delaySyncParamMinMsAtomic { 0.0 };
-    std::atomic<double> delaySyncParamMaxMsAtomic { 2000.0 };
 
     // Audio-thread state machines (never touched outside audio callback once prepared)
     GateState gateState = GateState::TailsRinging;

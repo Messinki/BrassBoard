@@ -139,11 +139,6 @@ std::vector<PatchGraphComponent::VisualNode> PatchGraphComponent::buildVisualNod
         {
             n.subtitle = "IN " + formatGainDb(liveSend, 1);
         }
-        else if (s.delaySync.mode == DelaySyncMode::HostBpmSync || s.delaySync.mode == DelaySyncMode::BeatFractionParam)
-        {
-            const double ms = computeDelayMs(audioEngine.getTempoClock().getBpm(), s.delaySync.fraction);
-            n.subtitle = beatFractionToString(s.delaySync.fraction) + " (" + juce::String(std::round(ms), 0) + "ms)";
-        }
         else if (s.alwaysOnUtility)
         {
             n.subtitle = s.pluginDesc.pluginFormatName + " | Always On";

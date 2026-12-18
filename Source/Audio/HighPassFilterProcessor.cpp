@@ -257,6 +257,7 @@ public:
     ~HighPassFilterEditor() override
     {
         stopTimer();
+        processor.editorBeingDeleted(this);
         setLookAndFeel(nullptr);
     }
 

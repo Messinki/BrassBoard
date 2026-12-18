@@ -311,7 +311,6 @@ bool AudioEngine::loadRigSet(const RigSet& newSet, juce::String* outWarnings)
                 slotNode->autoConfigureWetOnly();
             }
 
-            slotNode->applyDelaySyncForBpm(sanitizedSet.defaultBpm);
             strip->addSlot(slotNode);
         }
 
@@ -468,10 +467,6 @@ juce::String AudioEngine::addPluginSlot(const juce::String& channelId,
     // from whether any button or expression pedal controls the slot's input or output volume.
     const bool looksLikePreFxUtility = isPreFxUtilityPluginName(desc.name);
     cfg.alwaysOnUtility = true; // Newly added node has no pedal assigned yet -> always-on until mapped
-
-    const auto lowerName = desc.name.toLowerCase();
-    if (lowerName.contains("timeless") || lowerName.contains("delay") || lowerName.contains("echo"))
-        cfg.delaySync.mode = DelaySyncMode::HostBpmSync;
 
     auto newNode = std::make_shared<FxSlotNode>(cfg, std::move(instance));
     newNode->prepareToPlay(sr, bs, &tempoClock);
@@ -816,14 +811,11 @@ void AudioEngine::syncConfigParametersToRuntime()
                     if (auto liveSlot = liveCh->findSlotById(slotCfg.id))
                     {
                         liveSlot->getMutableConfig().displayName = slotCfg.displayName;
-                        liveSlot->getMutableConfig().delaySync = slotCfg.delaySync;
                         liveSlot->getMutableConfig().alwaysOnUtility = slotCfg.alwaysOnUtility;
-                        liveSlot->setDelaySyncConfig(slotCfg.delaySync);
                         liveSlot->setAlwaysOnUtility(slotCfg.alwaysOnUtility);
                         liveSlot->setCutoffMode(slotCfg.cutoffMode);
                         liveSlot->setResetTailsOnGateClose(slotCfg.resetTailsOnGateClose);
                         liveSlot->setWetGain(slotCfg.wetGain);
-                        liveSlot->applyDelaySyncForBpm(tempoClock.getBpm());
                     }
                 }
                 break;
@@ -1061,12 +1053,6 @@ void AudioEngine::registerTapTempo()
     lastTapTimestampMs.store(nowMs, std::memory_order_relaxed);
     const double newBpm = tempoClock.registerTap(nowMs);
 
-    if (auto runtime = getRuntimeSnapshot())
-    {
-        for (auto& ch : runtime->channels)
-            if (ch) ch->notifyBpmChanged(newBpm);
-    }
-
     if (onBpmChanged)
         onBpmChanged(newBpm);
 }
@@ -1076,12 +1062,6 @@ void AudioEngine::setMasterBpm(double bpm)
     tempoClock.setBpm(bpm);
     const double clamped = tempoClock.getBpm();
     activeConfig.defaultBpm = clamped;
-
-    if (auto runtime = getRuntimeSnapshot())
-    {
-        for (auto& ch : runtime->channels)
-            if (ch) ch->notifyBpmChanged(clamped);
-    }
 
     if (onBpmChanged)
         onBpmChanged(clamped);

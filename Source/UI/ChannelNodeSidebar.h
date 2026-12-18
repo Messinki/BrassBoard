@@ -11,7 +11,7 @@ namespace brassboard {
 /**
  * Left column of Edit Mode: unified scrollable sidebar containing both
  * Section 1 (Input Channels + inline Default Input HPF) and
- * Section 2 (Selected Node host / routing / delay-sync settings).
+ * Section 2 (Selected Node host / routing settings).
  */
 class ChannelNodeSidebar : public juce::Component
 {
@@ -86,12 +86,6 @@ private:
     juce::TextButton nodeRemoveBtn { "Remove" };
     juce::Label nodeWetGainLbl { {}, "Level" };
     juce::Slider nodeWetGainSlider;
-    juce::Label nodeDelaySyncLbl { {}, "Delay Tempo Sync" };
-    juce::ComboBox nodeDelayModeBox;
-    juce::ComboBox nodeDelayFracBox;
-    juce::TextEditor nodeDelayFixedMsEdit;
-    juce::ComboBox nodeDelayParamBox;
-    juce::Label nodeDelayInfoLbl;
 
     InputChannelConfig* getSelectedChannelConfig();
     void commitChannelEdits();
